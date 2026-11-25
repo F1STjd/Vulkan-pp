@@ -30,6 +30,10 @@ inline constexpr std::array workspace_regions {
 
 inline constexpr vk::DeviceSize region_alignment {16U};
 
+inline constexpr workspace_sizes default_workspace_sizes {
+  .scratch_bytes = fiat::detail::partial_scratch_bytes + sizeof(float),
+};
+
 [[nodiscard]]
 constexpr
 auto
@@ -137,6 +141,7 @@ bind_workspace(const workspace& available)
 }
 
 static_assert(workspace_bytes({.scratch_bytes = 4'104UZ}) == 4'112U);
+static_assert(workspace_bytes(default_workspace_sizes) == 4'112U);
 static_assert(
   region_bounds({.table_bytes = 1UZ, .scratch_bytes = 8UZ}) ==
   std::array<vk::DeviceSize, 4UZ> {0U, 16U, 16U, 32U});

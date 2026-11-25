@@ -259,7 +259,7 @@ static_assert(
 
 static_assert(
   covers(
-    {.scratch_bytes = fiat::detail::partial_scratch_bytes},
+    default_workspace_sizes,
     fiat::workspace_of<fiat::scan_stage<
       fiat::chain<>,
       fiat::plus,
@@ -726,8 +726,8 @@ private:
         limits.maxComputeWorkGroupInvocations));
     const auto group_size = std::bit_floor(clamped_group_size);
 
-    auto default_workspace = create_workspace(
-      *device, *pool, {.scratch_bytes = fiat::detail::partial_scratch_bytes});
+    auto default_workspace =
+      create_workspace(*device, *pool, default_workspace_sizes);
     if (!default_workspace)
     {
       return std::unexpected {default_workspace.error()};
