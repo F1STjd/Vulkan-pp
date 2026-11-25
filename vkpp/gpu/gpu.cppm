@@ -26,6 +26,7 @@ import vkpp.query;
 export import vkpp.cstring_view;
 export import :recorder;
 export import :workspace;
+export import :execute;
 
 namespace vkpp::gpu
 {
