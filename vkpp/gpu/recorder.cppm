@@ -261,9 +261,10 @@ record_kernel(
     }
     const std::uint32_t groups = std::min(
       divide_rounding_up(count, context.group_size()), rule.maximum_groups);
-    for (const auto& kernel : kernels)
+    for (const auto index : std::views::indices(kernels.size()))
     {
-      record_barrier(command_buffer, compute_reuse);
+      if (index != 0UZ) { record_barrier(command_buffer, compute_reuse); }
+      const auto& kernel = kernels[ index ];
       command_buffer.bindPipeline(
         vk::PipelineBindPoint::eCompute, *kernel->get().pipeline());
       push_compute<descriptor_table_backend::classic>(

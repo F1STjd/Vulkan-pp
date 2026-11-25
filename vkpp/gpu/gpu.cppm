@@ -1584,6 +1584,7 @@ record(
   {
     return error;
   }
+  record_barrier(command_buffer, compute_reuse);
   if (
     auto error = record(
       command_buffer,
