@@ -1320,6 +1320,7 @@ workspace_requirements(const context&, const Computation& computation)
 
 export
 template<fiat::scalar Element, class Stage>
+  requires (Stage::skeleton == fiat::skeleton_kind::reduce)
 [[nodiscard]]
 auto
 record(
@@ -1328,16 +1329,25 @@ record(
   const sink_pipeline<Element, Stage>& computation,
   workspace& workspace) -> std::expected<void, error_t>
 {
-  return bind_workspace<Stage>(workspace).and_then(
-    [ & ](
-      const region_addresses<Stage>& regions) -> std::expected<void, error_t> {
-      return record_kernel<Element>(
-        command_buffer,
-        context,
-        computation.stage(),
-        regions,
-        computation.source());
-    });
+  const auto regions = bind_workspace<Stage>(workspace);
+  if (!regions) { return std::unexpected {regions.error()}; }
+
+  const auto source = computation.source().addressed_view(context.device());
+  if (!source) { return std::unexpected {source.error()}; }
+
+  port_addresses<Element, Stage> addresses {};
+  addresses[ 0UZ ] = source->device_address();
+  addresses[ 1UZ ] =
+    workspace.address(workspace_region::scratch) + fiat::reduce_result_offset;
+  std::ranges::copy(
+    *regions, std::span {addresses}.last(regions->size()).begin());
+
+  return record_kernel<Element>(
+    command_buffer,
+    context,
+    computation.stage(),
+    addresses,
+    computation.source().size());
 }
 
 template<fiat::scalar Element, class Stage>
@@ -1364,6 +1374,7 @@ record_sink_result(
 
 export
 template<fiat::scalar Element, class Stage>
+  requires (Stage::skeleton == fiat::skeleton_kind::reduce)
 [[nodiscard]]
 auto
 run(
@@ -1390,6 +1401,7 @@ run(
 
 export
 template<fiat::scalar Element, class Stage>
+  requires (Stage::skeleton == fiat::skeleton_kind::reduce)
 [[nodiscard]]
 auto
 run(context& context, const sink_pipeline<Element, Stage>& computation)
@@ -1398,6 +1410,7 @@ run(context& context, const sink_pipeline<Element, Stage>& computation)
 
 export
 template<fiat::scalar Element, class Stage>
+  requires (Stage::skeleton == fiat::skeleton_kind::reduce)
 [[nodiscard]]
 auto
 operator |(const sink_pipeline<Element, Stage>& computation, keep_stage stage)
@@ -1411,13 +1424,31 @@ operator |(const sink_pipeline<Element, Stage>& computation, keep_stage stage)
     context,
     [ & ](
       vk::raii::CommandBuffer& command_buffer) -> std::expected<void, error_t> {
-      return record_sink_result(
-        command_buffer,
-        context,
-        computation,
-        context.default_workspace(),
-        slot->buffer().buffer(),
-        copy_write_to_compute);
+      const auto regions = bind_wokspace<Stage>(context.default_workspace());
+      if (!regions) { return std::unexpected {regions.error()}; }
+
+      const auto source = computation.source().addressed_view(context.device());
+      if (!source) { return std::unexpected {source.error()}; }
+
+      port_addresses<Element, Stage> addresses {};
+      addresses[ 0UZ ] = source->device_address();
+      addresses[ 1UZ ] = slot.address();
+      std::ranges::copy(
+        *regions, std::span {addresses}.last(regions->size()).begin());
+
+      if (
+        auto error = record_kernel<Element>(
+          command_buffer,
+          context,
+          computation.stage(),
+          addresses,
+          computation.source().size());
+        !error)
+      {
+        return error;
+      }
+      record_barrier(command_buffer, compute_write_to_any_read);
+      return {};
     })
     .transform([ & ] -> device_scalar<Element> { return std::move(*slot); });
 }
@@ -1429,7 +1460,9 @@ inline constexpr std::uint32_t result_port_size {
 
 export
 template<fiat::scalar Element, class Stage>
-  requires (result_port_size<Element, Stage> != 0U)
+  requires (
+    result_port_size<Element, Stage> != 0U &&
+    Stage::skeleton != fiat::skeleton_kind::reduce)
 [[nodiscard]]
 auto
 record(
@@ -1452,7 +1485,9 @@ record(
 
 export
 template<fiat::scalar Element, class Stage>
-  requires (result_port_size<Element, Stage> != 0U)
+  requires (
+    result_port_size<Element, Stage> != 0U &&
+    Stage::skeleton != fiat::skeleton_kind::reduce)
 [[nodiscard]]
 auto
 run(
@@ -1477,7 +1512,9 @@ run(
 
 export
 template<fiat::scalar Element, class Stage>
-  requires (result_port_size<Element, Stage> != 0U)
+  requires (
+    result_port_size<Element, Stage> != 0U &&
+    Stage::skeleton != fiat::skeleton_kind::reduce)
 [[nodiscard]]
 auto
 run(context& context, const sink_pipeline<Element, Stage>& computation)
