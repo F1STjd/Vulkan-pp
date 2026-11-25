@@ -1103,7 +1103,7 @@ record(
   const std::array written {output_view->device_address()};
   if (auto distinct = check_distinct_addresses(written); !distinct)
   {
-    distinct;
+    return distinct;
   }
 
   const port_addresses<Element, Stage> addresses {

@@ -308,7 +308,7 @@ record_graph_node(
   std::index_sequence<PortIndices...>) -> std::expected<void, error_t>
 {
   constexpr auto graph = GraphSource {}();
-  constexpr auto node  = std::get<NodeIndex, decltype(graph.nodes)>;
+  constexpr auto node  = std::get<NodeIndex>(graph.nodes);
   using node_type      = std::tuple_element_t<NodeIndex, decltype(graph.nodes)>;
   using stage_type     = typename graph_node_traits<node_type>::stage_type;
   using element_type   = typename graph_node_traits<node_type>::element_type;
