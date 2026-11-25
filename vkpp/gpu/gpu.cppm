@@ -789,10 +789,10 @@ inline constexpr std::string_view transform_mismatch {
 };
 
 inline constexpr std::string_view transform_with_mismatch {
-  "this fiat::transform_with cannot run on this array: the uniform element "
-  "type must match the array element type, every further runtime argument must "
-  "have that element type, and the lambda must take (value, uniform, "
-  "arguments...)"
+  "this vkpp::gpu::transform_with cannot run on this array: the uniform "
+  "element type must match the array element type, every further runtime "
+  "argument must have that element type, and the lambda must take (value, "
+  "uniform, arguments...)"
 };
 
 inline constexpr std::string_view foreach_mismatch {
@@ -997,13 +997,71 @@ operator |(
       std::move(next)));
 }
 
+export template<fiat::scalar Uniform, class Stage>
+struct transform_with_stage
+{
+  const device_scalar<Uniform>& uniform;
+  Stage                         stage;
+};
+
+export
+template<fiat::scalar Uniform, class Operation, class... Arguments>
+[[nodiscard]]
+constexpr auto
+transform_with(
+  const device_scalar<Uniform>& uniform,
+  Operation                     operation,
+  Arguments... arguments)
+{
+  return transform_with_stage<
+    Uniform,
+    decltype(fiat::transform_with<Uniform>(operation, arguments...))
+  > {
+    .uniform = uniform,
+    .stage   = fiat::transform_with<Uniform>(operation, arguments...),
+  };
+}
+
+export template<fiat::scalar Element, fiat::scalar Uniform, class Stage>
+class transform_with_pipeline
+{
+public:
+  explicit transform_with_pipeline(
+    const device_array<Element>&  source,
+    const device_scalar<Uniform>& uniform,
+    Stage                         stage)
+  : source_ {source}, uniform_ {uniform}, stage_ {std::move(stage)}
+  {}
+
+  [[nodiscard]]
+  auto
+  source() const noexcept -> const device_array<Element>&
+  { return source_; }
+
+  [[nodiscard]]
+  auto
+  uniform() const noexcept -> const device_scalar<Uniform>&
+  { return uniform_; }
+
+  [[nodiscard]]
+  auto
+  stage() const noexcept -> const Stage&
+  { return stage_; }
+
+private:
+  const device_array<Element>&  source_;
+  const device_scalar<Uniform>& uniform_;
+  Stage                         stage_;
+};
+
 export
 template<fiat::scalar Element, fiat::scalar Uniform, class Operation>
 [[nodiscard]]
 auto
 operator |(
-  const device_array<Element>&                   source,
-  fiat::transform_with_stage<Uniform, Operation> stage)
+  const device_array<Element>& source,
+  transform_with_stage<Uniform, fiat::transform_with_stage<Uniform, Operation>>
+    stage)
 {
   if constexpr (!fiat::uniform_traceable<Operation, Element, Uniform>)
   {
@@ -1011,12 +1069,84 @@ operator |(
   }
   else
   {
-    return array_pipeline<
+    return transform_with_pipeline<
       Element,
+      Uniform,
       fiat::transform_with_stage<Uniform, Operation>
-    > {source, std::move(stage)};
+    > {source, stage.uniform, std::move(stage.stage)};
   }
 }
+
+export
+template<fiat::scalar Element, fiat::scalar Uniform, class Stage>
+[[nodiscard]]
+auto
+record(
+  vk::raii::CommandBuffer&                                command_buffer,
+  context&                                                context,
+  const transform_with_pipeline<Element, Uniform, Stage>& computation,
+  device_array<Element>& output) -> std::expected<void, error_t>
+{
+  const std::uint32_t count = computation.source().size();
+  if (output.size() != count)
+  {
+    return std::unexpected {make_app_error(app_error_code::invalid_data_size)};
+  }
+
+  const auto source_view =
+    computation.source().addressed_view(context.device());
+  if (!source_view) { return std::unexpected {source_view.error()}; }
+  const auto output_view = output.addressed_view(context.device());
+  if (!output_view) { return std::unexpected {output_view.error()}; }
+
+  const std::array written {output_view->device_address()};
+  if (auto distinct = check_distinct_addresses(written); !distinct)
+  {
+    distinct;
+  }
+
+  const port_addresses<Element, Stage> addresses {
+    source_view->device_address(),
+    output_view->device_address(),
+    computation.uniform().address(),
+  };
+  return record_kernel<Element>(
+    command_buffer, context, computation.stage(), addresses, count);
+}
+
+export
+template<fiat::scalar Element, fiat::scalar Uniform, class Stage>
+[[nodiscard]]
+auto
+run(
+  context&                                                context,
+  const transform_with_pipeline<Element, Uniform, Stage>& computation,
+  device_array<Element>& output) -> std::expected<void, error_t>
+{
+  return submit_and_wait(
+    context,
+    [ & ](
+      vk::raii::CommandBuffer& command_buffer) -> std::expected<void, error_t> {
+      if (
+        auto error = record(command_buffer, context, computation, output);
+        !error)
+      {
+        return error;
+      }
+      record_barrier(command_buffer, compute_write_to_any_read);
+      return {};
+    });
+}
+
+export
+template<fiat::scalar Element, fiat::scalar Uniform, class Stage>
+[[nodiscard]]
+auto
+run(
+  context&                                                context,
+  const transform_with_pipeline<Element, Uniform, Stage>& computation)
+  -> std::expected<device_array<Element>, error_t>
+{ return run_into_new_array<Element>(context, computation); }
 
 export template<fiat::soa_element Element, class Operation>
 class foreach_pipeline
@@ -1424,7 +1554,7 @@ operator |(const sink_pipeline<Element, Stage>& computation, keep_stage stage)
     context,
     [ & ](
       vk::raii::CommandBuffer& command_buffer) -> std::expected<void, error_t> {
-      const auto regions = bind_wokspace<Stage>(context.default_workspace());
+      const auto regions = bind_workspace<Stage>(context.default_workspace());
       if (!regions) { return std::unexpected {regions.error()}; }
 
       const auto source = computation.source().addressed_view(context.device());
@@ -1432,7 +1562,7 @@ operator |(const sink_pipeline<Element, Stage>& computation, keep_stage stage)
 
       port_addresses<Element, Stage> addresses {};
       addresses[ 0UZ ] = source->device_address();
-      addresses[ 1UZ ] = slot.address();
+      addresses[ 1UZ ] = slot->address();
       std::ranges::copy(
         *regions, std::span {addresses}.last(regions->size()).begin());
 
