@@ -140,6 +140,82 @@ bind_workspace(const workspace& available)
   return addresses;
 }
 
+[[nodiscard]]
+constexpr
+auto
+to_workspace_region(fiat::graph_buffer_region region) -> workspace_region
+{
+  return workspace_region {
+    static_cast<std::underlying_type_t<workspace_region>>(
+      std::to_underlying(region) - 1U),
+  };
+}
+
+template<class Stage, std::size_t PortCount>
+struct graph_node_addresses
+{
+  std::array<vk::DeviceAddress, PortCount> ports {};
+  region_addresses<Stage>                  regions {};
+};
+
+template<
+  std::size_t NodeIndex,
+  std::size_t FirstPort,
+  class Node,
+  std::size_t NodeCount,
+  std::size_t PortCount
+>
+[[nodiscard]]
+auto
+resolve_graph_node_addresses(
+  const workspace&                                  available,
+  const Node&                                       node,
+  const fiat::graph_analysis<NodeCount, PortCount>& analysis)
+  -> graph_node_addresses<typename Node::stage_type, Node::port_count>
+{
+  graph_node_addresses<typename Node::stage_type, Node::port_count> result {};
+  for (const auto port_index : std::views::indices(Node::port_count))
+  {
+    const auto& port = node.bound_ports[ port_index ];
+    if (port.region != fiat::graph_buffer_region::external)
+    {
+      result.ports[ port_index ] =
+        available.address(to_workspace_region(port.region)) +
+        vk::DeviceSize {analysis.buffer_offsets[ FirstPort + port_index ]};
+    }
+  }
+  result.regions = node_region_addresses<typename Node::stage_type>(
+    available, analysis.workspace_offsets[ NodeIndex ]);
+  return result;
+}
+
+template<class Stage>
+[[nodiscard]]
+auto
+node_region_addresses(
+  const workspace& available, const fiat::graph_workspace_offsets& offsets)
+  -> region_addresses<Stage>
+{
+  constexpr auto   required = fiat::workspace_of<Stage>;
+  const std::array region_offsets {
+    offsets.table,
+    offsets.ping_pong,
+    offsets.scratch,
+  };
+  region_addresses<Stage> addresses {};
+  auto                    next = addresses.begin();
+  for (const auto region : workspace_regions)
+  {
+    const auto index = std::to_underlying(region);
+    if (required.regions()[ index ] != 0UZ)
+    {
+      *next++ =
+        available.address(region) + vk::DeviceSize {region_offsets[ index ]};
+    }
+  }
+  return addresses;
+}
+
 static_assert(workspace_bytes({.scratch_bytes = 4'104UZ}) == 4'112U);
 static_assert(workspace_bytes(default_workspace_sizes) == 4'112U);
 static_assert(
