@@ -350,4 +350,169 @@ record_graph_node(
     command_buffer, context, node.stage, addresses, count);
 }
 
+export
+template<
+  std::same_as<context> Context,
+  graph_source          GraphSource,
+  fiat::scalar... Elements
+>
+[[nodiscard]]
+auto
+record(
+  vk::raii::CommandBuffer& command_buffer,
+  Context&                 context,
+  GraphSource,
+  workspace& workspace,
+  const device_array<Elements>&... arrays) -> std::expected<void, error_t>
+{
+  constexpr auto graph          = GraphSource {}();
+  constexpr auto node_count     = std::tuple_size_v<decltype(graph.nodes)>;
+  constexpr auto ports          = flattened_ports(graph.nodes);
+  constexpr auto external_count = external_allocation_count(ports);
+
+  static_assert(
+    !has_ping_pong(graph),
+    "vkpp::gpu graph lowering does not support ping-pong buffers yet");
+  static_assert(
+    sizeof...(Elements) == external_count,
+    "vkpp::gpu graph lowering expects one device_array per external "
+    "allocation");
+  if constexpr (sizeof...(Elements) == external_count)
+  {
+    validate_graph_port_types<GraphSource, std::tuple<Elements...>>(
+      std::make_index_sequence<node_count> {});
+  }
+
+  if (!covers(workspace.sizes(), graph.analysis.requirements))
+  {
+    return std::unexpected {make_app_error(app_error_code::invalid_data_size)};
+  }
+
+  const std::array<std::uint32_t, sizeof...(Elements)> external_counts {
+    arrays.size()...,
+  };
+  const std::array<vk::DeviceSize, sizeof...(Elements)> external_bytes {
+    arrays.size_bytes()...,
+  };
+  const bool sizes_valid =
+    [ & ]<std::size_t... NodeIndices>(std::index_sequence<NodeIndices...>)
+    -> bool {
+    return (
+      validate_node_sizes<GraphSource, NodeIndices>(
+        external_counts,
+        external_bytes,
+        std::make_index_sequence<
+          std::tuple_element_t<NodeIndices, decltype(graph.nodes)>::port_count
+        > {}) &&
+      ...);
+  }(std::make_index_sequence<node_count> {});
+  if (!sizes_valid)
+  {
+    return std::unexpected {make_app_error(app_error_code::invalid_data_size)};
+  }
+
+  const std::array bound_external {
+    arrays.addressed_view(context.device())
+      .transform([](const auto& view) -> vk::DeviceAddress {
+        return view.device_address();
+      })...,
+  };
+  std::array<vk::DeviceAddress, sizeof...(Elements)> external_addresses {};
+  for (const auto index : std::views::indices(bound_external.size()))
+  {
+    if (!bound_external[ index ])
+    {
+      return std::unexpected {bound_external[ index ].error()};
+    }
+    external_addresses[ index ] = *bound_external[ index ];
+  }
+
+  constexpr auto order       = sorted_node_order(graph.analysis);
+  constexpr auto first_ports = std::apply(
+    [](const auto&... node) -> std::array<std::size_t, node_count> {
+      return node_first_ports<std::remove_cvref_t<decltype(node)>...>();
+    },
+    graph.nodes);
+
+  std::expected<void, error_t> status {};
+  [ & ]<std::size_t... Steps>(std::index_sequence<Steps...>) -> void {
+    (
+      [ & ] -> void {
+        if (!status) { return; }
+        constexpr std::size_t node_index = order[ Steps ];
+        if constexpr (
+          Steps > 0UZ &&
+          graph.analysis.barrier_levels[ order[ Steps ] ] !=
+            graph.analysis.barrier_levels[ order[ Steps - 1UZ ] ])
+        {
+          record_barrier(command_buffer, compute_reuse);
+        }
+        using node_type =
+          std::tuple_element_t<node_index, decltype(graph.nodes)>;
+        status = record_graph_node<
+          GraphSource,
+          node_index,
+          first_ports[ node_index ]
+        >(command_buffer,
+          context,
+          workspace,
+          external_addresses,
+          external_counts,
+          std::make_index_sequence<node_type::port_count> {});
+      }(),
+      ...);
+  }(std::make_index_sequence<node_count> {});
+  return status;
+}
+
+export
+template<
+  std::same_as<context> Context,
+  graph_source          GraphSource,
+  fiat::scalar... Elements
+>
+[[nodiscard]]
+auto
+run(
+  Context&    context,
+  GraphSource source,
+  workspace&  workspace,
+  const device_array<Elements>&... arrays) -> std::expected<void, error_t>
+{
+  return submit_and_wait(
+    context,
+    [ & ](
+      vk::raii::CommandBuffer& command_buffer) -> std::expected<void, error_t> {
+      if (
+        auto error =
+          record(command_buffer, context, source, workspace, arrays...);
+        !error)
+      {
+        return error;
+      }
+      record_barrier(command_buffer, compute_write_to_any_read);
+      return {};
+    });
+}
+
+export
+template<
+  std::same_as<context> Context,
+  graph_source          GraphSource,
+  fiat::scalar... Elements
+>
+[[nodiscard]]
+auto
+execute(
+  Context& context, GraphSource source, const device_array<Elements>&... arrays)
+  -> std::expected<void, error_t>
+{
+  constexpr auto graph = GraphSource {}();
+  static_assert(
+    covers(default_workspace_sizes, graph.analysis.requirements),
+    "this fiat graph exceeds the default workspace; allocate a workspace and "
+    "call vkpp::gpu::run");
+  return run(context, source, context.default_workspace(), arrays...);
+}
+
 } // namespace vkpp::gpu
