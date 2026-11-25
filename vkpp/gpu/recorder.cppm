@@ -351,7 +351,7 @@ record_kernel(
       check_distinct_addresses(std::span {written}.first(written_count));
     !distinct)
   {
-    return distinct;
+    return std::unexpected {distinct.error()};
   }
   std::ranges::copy(
     regions, std::span {addresses}.last(regions.size()).begin());

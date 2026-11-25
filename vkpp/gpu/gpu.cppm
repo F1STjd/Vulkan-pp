@@ -1762,7 +1762,7 @@ record(
       workspace);
     !error)
   {
-    return error;
+    return std::unexpected {error.error()};
   }
   record_barrier(command_buffer, compute_write_to_any_read);
   return record_kernel<Element>(
