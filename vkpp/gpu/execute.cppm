@@ -227,10 +227,208 @@ validate_graph_port_types(std::index_sequence<NodeIndices...>)
     ...);
 }
 
+[[nodiscard]]
+constexpr
+auto
+is_runtime_lane(const fiat::graph_port& port) -> bool
+{
+  return port.region == fiat::graph_buffer_region::ping_pong &&
+         port.bytes == 0UZ;
+}
+
+template<std::size_t PortCount>
+struct runtime_lane_set
+{
+  std::array<std::size_t, PortCount> identities {};
+  std::size_t                        count {};
+};
+
+template<std::size_t PortCount>
+consteval
+auto
+runtime_lane_set_of(const std::array<fiat::graph_port, PortCount>& ports)
+  -> runtime_lane_set<PortCount>
+{
+  runtime_lane_set<PortCount> result {};
+  for (const auto& port : ports)
+  {
+    if (is_runtime_lane(port))
+    {
+      result.identities[ result.count ] = port.allocation_identity;
+      ++result.count;
+    }
+  }
+  const auto used = std::span {result.identities}.first(result.count);
+  std::ranges::sort(used);
+  result.count -= std::ranges::unique(used).size();
+  return result;
+}
+
+template<std::size_t LaneCount, std::size_t PortCount>
+struct runtime_lanes
+{
+  std::array<std::size_t, PortCount> lane_of_port {};
+  std::array<std::size_t, LaneCount> element_bytes {};
+};
+
+template<std::size_t LaneCount, std::size_t PortCount>
+consteval
+auto
+runtime_lanes_of(const std::array<fiat::graph_port, PortCount>& ports)
+  -> runtime_lanes<LaneCount, PortCount>
+{
+  const auto set        = runtime_lane_set_of(ports);
+  const auto identities = std::span {set.identities}.first(LaneCount);
+  runtime_lanes<LaneCount, PortCount> result {};
+  result.lane_of_port.fill(LaneCount);
+  for (const auto port_index : std::views::indices(PortCount))
+  {
+    const auto& port = ports[ port_index ];
+    if (!is_runtime_lane(port)) { continue; }
+    const auto lane = static_cast<std::size_t>(std::ranges::distance(
+      identities.begin(),
+      std::ranges::find(identities, port.allocation_identity)));
+    result.lane_of_port[ port_index ] = lane;
+    result.element_bytes[ lane ] =
+      std::max(result.element_bytes[ lane ], port.element);
+  }
+  return result;
+}
+
+template<std::size_t ExternalCount, std::size_t PortCount>
+consteval
+auto
+external_indices(const std::array<fiat::graph_port, PortCount>& ports)
+  -> std::array<std::size_t, PortCount>
+{
+  const auto external_ids = external_allocation_ids<ExternalCount>(ports);
+  std::array<std::size_t, PortCount> result {};
+  for (const auto port_index : std::views::indices(PortCount))
+  {
+    result[ port_index ] = static_cast<std::size_t>(std::ranges::distance(
+      external_ids.begin(),
+      std::ranges::find(external_ids, ports[ port_index ].allocation_identity)));
+  }
+  return result;
+}
+
+template<std::size_t PortCount>
+struct graph_port_layout
+{
+  workspace_sizes                       requirements {};
+  std::array<vk::DeviceSize, PortCount> offsets {};
+  std::array<std::uint32_t, PortCount>  counts {};
+};
+
+template<std::size_t NodeCount, std::size_t PortCount>
+consteval
+auto
+fixed_port_layout(
+  const fiat::graph_analysis<NodeCount, PortCount>& analysis,
+  const std::array<fiat::graph_port, PortCount>&    ports)
+  -> graph_port_layout<PortCount>
+{
+  graph_port_layout<PortCount> layout {.requirements = analysis.requirements};
+  for (const auto port_index : std::views::indices(PortCount))
+  {
+    const auto& port = ports[ port_index ];
+    layout.offsets[ port_index ] =
+      vk::DeviceSize {analysis.buffer_offsets[ port_index ]};
+    if (port.element_bytes != 0UZ)
+    {
+      layout.counts[ port_index ] =
+        static_cast<std::uint32_t>(port.bytes / port.element_bytes);
+    }
+  }
+  return layout;
+}
+
+template<
+  graph_source GraphSource,
+  std::size_t  PortCount,
+  std::size_t  ExternalCount
+>
+[[nodiscard]]
+auto
+graph_port_layout_of(
+  const std::array<std::uint32_t, ExternalCount>& external_counts)
+  -> graph_port_layout<PortCount>
+{
+  constexpr auto graph      = GraphSource {}();
+  constexpr auto ports      = flattened_ports(graph.nodes);
+  constexpr auto fixed      = fixed_port_layout(graph.analysis, ports);
+  constexpr auto lane_count = runtime_lane_set_of(ports).count;
+  if constexpr (lane_count == 0UZ) { return fixed; }
+  else
+  {
+    constexpr auto node_count  = std::tuple_size_v<decltype(graph.nodes)>;
+    constexpr auto lanes       = runtime_lanes_of<lane_count>(ports);
+    constexpr auto external    = external_indices<ExternalCount>(ports);
+    constexpr auto first_ports = std::apply(
+      [](const auto&... node) -> std::array<std::size_t, node_count> {
+        return node_first_ports<std::remove_cvref_t<decltype(node)>...>();
+      },
+      graph.nodes);
+    constexpr auto node_port_counts = std::apply(
+      [](const auto&... node) -> std::array<std::size_t, node_count> {
+        return {std::remove_cvref_t<decltype(node)>::port_count...};
+      },
+      graph.nodes);
+
+    std::array<std::uint32_t, lane_count> lane_counts {};
+    for (const auto node_index : graph.analysis.topological_order)
+    {
+      const std::size_t   first_port = first_ports[ node_index ];
+      const std::size_t   first_lane = lanes.lane_of_port[ first_port ];
+      const std::uint32_t dispatch_count =
+        ports[ first_port ].region == fiat::graph_buffer_region::external
+          ? external_counts[ external[ first_port ] ]
+        : first_lane != lane_count
+          ? lane_counts[ first_lane ]
+          : fixed.counts[ first_port ];
+      for (
+        const auto port_index : std::views::iota(
+          first_port, first_port + node_port_counts[ node_index ]))
+      {
+        const auto lane = lanes.lane_of_port[ port_index ];
+        if (lane != lane_count && lane_counts[ lane ] == 0U)
+        {
+          lane_counts[ lane ] = dispatch_count;
+        }
+      }
+    }
+
+    auto        layout = fixed;
+    std::size_t end    = layout.requirements.ping_pong_bytes;
+    std::array<vk::DeviceSize, lane_count> lane_offsets {};
+    for (const auto lane : std::views::indices(lane_count))
+    {
+      const std::size_t alignment = lanes.element_bytes[ lane ];
+      const std::size_t offset =
+        std::saturating_add(end, alignment - 1UZ) / alignment * alignment;
+      lane_offsets[ lane ] = vk::DeviceSize {offset};
+      end                  = std::saturating_add(
+        offset,
+        std::saturating_mul(std::size_t {lane_counts[ lane ]}, alignment));
+    }
+    layout.requirements.ping_pong_bytes = end;
+    for (const auto port_index : std::views::indices(PortCount))
+    {
+      const auto lane = lanes.lane_of_port[ port_index ];
+      if (lane == lane_count) { continue; }
+      layout.offsets[ port_index ] = lane_offsets[ lane ];
+      layout.counts[ port_index ]  = lane_counts[ lane ];
+    }
+    return layout;
+  }
+}
+
 template<
   graph_source GraphSource,
   std::size_t  NodeIndex,
+  std::size_t  FirstPort,
   std::size_t  ExternalCount,
+  std::size_t  PortCount,
   std::size_t... PortIndices
 >
 [[nodiscard]]
@@ -238,6 +436,7 @@ auto
 validate_node_sizes(
   const std::array<std::uint32_t, ExternalCount>&  external_counts,
   const std::array<vk::DeviceSize, ExternalCount>& external_bytes,
+  const graph_port_layout<PortCount>&              layout,
   std::index_sequence<PortIndices...>) -> bool
 {
   constexpr auto graph = GraphSource {}();
@@ -276,7 +475,7 @@ validate_node_sizes(
       }
       else
       {
-        return static_cast<std::uint32_t>(port.bytes / port.element_bytes);
+        return layout.counts[ FirstPort + PortIndices ];
       }
     }()...,
   };
@@ -296,6 +495,7 @@ template<
   std::size_t           FirstPort,
   std::same_as<context> Context,
   std::size_t           ExternalCount,
+  std::size_t           PortCount,
   std::size_t... PortIndices
 >
 [[nodiscard]]
@@ -306,6 +506,7 @@ record_graph_node(
   workspace&                                          workspace,
   const std::array<vk::DeviceAddress, ExternalCount>& external_address,
   const std::array<std::uint32_t, ExternalCount>&     external_counts,
+  const graph_port_layout<PortCount>&                 layout,
   std::index_sequence<PortIndices...>) -> std::expected<void, error_t>
 {
   constexpr auto graph = GraphSource {}();
@@ -315,7 +516,7 @@ record_graph_node(
   using element_type   = typename graph_node_traits<node_type>::element_type;
 
   const auto resolved = resolve_graph_node_addresses<NodeIndex, FirstPort>(
-    workspace, node, graph.analysis);
+    workspace, node, graph.analysis, layout.offsets);
   port_addresses<element_type, stage_type> addresses {};
   (
     [ & ] -> void {
@@ -343,12 +544,36 @@ record_graph_node(
     }
     else
     {
-      return static_cast<std::uint32_t>(
-        first_port.bytes / first_port.element_bytes);
+      return layout.counts[ FirstPort ];
     }
   }();
   return record_kernel<element_type>(
     command_buffer, context, node.stage, addresses, count);
+}
+
+export
+template<
+  std::same_as<context> Context,
+  graph_source          GraphSource,
+  fiat::scalar... Elements
+>
+[[nodiscard]]
+auto
+workspace_requirements(
+  const Context&, GraphSource, const device_array<Elements>&... arrays)
+  -> workspace_sizes
+{
+  constexpr auto graph = GraphSource {}();
+  constexpr auto ports = flattened_ports(graph.nodes);
+  static_assert(
+    sizeof...(Elements) == external_allocation_count(ports),
+    "vkpp::gpu graph lowering expects one device_array per external "
+    "allocation");
+  const std::array<std::uint32_t, sizeof...(Elements)> external_counts {
+    arrays.size()...,
+  };
+  return graph_port_layout_of<GraphSource, ports.size()>(external_counts)
+    .requirements;
 }
 
 export
@@ -386,24 +611,32 @@ record(
       std::make_index_sequence<node_count> {});
   }
 
-  if (!covers(workspace.sizes(), graph.analysis.requirements))
-  {
-    return std::unexpected {make_app_error(app_error_code::invalid_data_size)};
-  }
-
   const std::array<std::uint32_t, sizeof...(Elements)> external_counts {
     arrays.size()...,
   };
   const std::array<vk::DeviceSize, sizeof...(Elements)> external_bytes {
     arrays.size_bytes()...,
   };
+  const auto layout =
+    graph_port_layout_of<GraphSource, ports.size()>(external_counts);
+  if (!covers(workspace.sizes(), layout.requirements))
+  {
+    return std::unexpected {make_app_error(app_error_code::invalid_data_size)};
+  }
+
+  constexpr auto first_ports = std::apply(
+    [](const auto&... node) -> std::array<std::size_t, node_count> {
+      return node_first_ports<std::remove_cvref_t<decltype(node)>...>();
+    },
+    graph.nodes);
   const bool sizes_valid =
     [ & ]<std::size_t... NodeIndices>(std::index_sequence<NodeIndices...>)
     -> bool {
     return (
-      validate_node_sizes<GraphSource, NodeIndices>(
+      validate_node_sizes<GraphSource, NodeIndices, first_ports[ NodeIndices ]>(
         external_counts,
         external_bytes,
+        layout,
         std::make_index_sequence<
           std::tuple_element_t<NodeIndices, decltype(graph.nodes)>::port_count
         > {}) &&
@@ -430,12 +663,7 @@ record(
     external_addresses[ index ] = *bound_external[ index ];
   }
 
-  constexpr auto order       = sorted_node_order(graph.analysis);
-  constexpr auto first_ports = std::apply(
-    [](const auto&... node) -> std::array<std::size_t, node_count> {
-      return node_first_ports<std::remove_cvref_t<decltype(node)>...>();
-    },
-    graph.nodes);
+  constexpr auto order = sorted_node_order(graph.analysis);
 
   std::expected<void, error_t> status {};
   [ & ]<std::size_t... Steps>(std::index_sequence<Steps...>) -> void {
@@ -461,6 +689,7 @@ record(
           workspace,
           external_addresses,
           external_counts,
+          layout,
           std::make_index_sequence<node_type::port_count> {});
       }(),
       ...);

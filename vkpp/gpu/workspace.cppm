@@ -170,7 +170,8 @@ auto
 resolve_graph_node_addresses(
   const workspace&                                  available,
   const Node&                                       node,
-  const fiat::graph_analysis<NodeCount, PortCount>& analysis)
+  const fiat::graph_analysis<NodeCount, PortCount>& analysis,
+  const std::array<vk::DeviceSize, PortCount>&      port_offsets)
   -> graph_node_addresses<typename Node::stage_type, Node::port_count>
 {
   graph_node_addresses<typename Node::stage_type, Node::port_count> result {};
@@ -183,7 +184,7 @@ resolve_graph_node_addresses(
     {
       result.ports[ port_index ] =
         available.address(to_workspace_region(port.region)) +
-        vk::DeviceSize {analysis.buffer_offsets[ FirstPort + port_index ]};
+        port_offsets[ FirstPort + port_index ];
     }
   }
   result.regions = node_region_addresses<typename Node::stage_type>(
