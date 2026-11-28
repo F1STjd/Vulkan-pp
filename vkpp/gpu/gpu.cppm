@@ -276,12 +276,19 @@ template<class Stage>
   requires requires { Stage::buckets; }
 inline constexpr std::uint32_t buckets_of<Stage> {Stage::buckets};
 
+template<class Stage>
+inline constexpr std::uint32_t companions_of {};
+
+template<class Stage>
+  requires requires { Stage::companions; }
+inline constexpr std::uint32_t companions_of<Stage> {Stage::companions};
+
 struct cached_kernel
 {
   std::uint64_t                  fingerprint {};
   std::string_view               entry {};
   std::span<const std::uint32_t> words {};
-  std::array<std::uint32_t, 2UZ> specialization {};
+  std::array<std::uint32_t, 3UZ> specialization {};
   compute_pipeline               pipeline {};
 };
 
@@ -334,9 +341,10 @@ public:
     constexpr std::span<const std::uint32_t> words {traits::words};
     constexpr std::uint64_t    fingerprint = fiat::fingerprint(traits::words);
     constexpr std::string_view entry       = traits::entries[ EntryIndex ];
-    const std::array<std::uint32_t, 2UZ> specialization_values {
+    const std::array<std::uint32_t, 3UZ> specialization_values {
       group_size_,
       buckets_of<Stage>,
+      companions_of<Stage>,
     };
 
     const auto found = std::ranges::find_if(
@@ -348,20 +356,32 @@ public:
       });
     if (found != kernels_.end()) { return std::cref(found->pipeline); }
 
-    const specialization_constant group_size_spec {
-      .id    = fiat::group_size_constant_id,
-      .value = specialization_values[ fiat::group_size_constant_id ],
+    std::array<specialization_constant, 3UZ> specialization_entries {
+      specialization_constant {
+        .id    = fiat::group_size_constant_id,
+        .value = specialization_values[ fiat::group_size_constant_id ],
+      },
     };
-    const specialization_constant buckets_spec {
-      .id    = fiat::buckets_constant_id,
-      .value = specialization_values[ fiat::buckets_constant_id ],
-    };
-    const std::array one {group_size_spec};
-    const std::array two {group_size_spec, buckets_spec};
-    const auto       specialization =
-      buckets_of<Stage> == 0U
-        ? std::span<const specialization_constant> {one}
-        : std::span<const specialization_constant> {two};
+    std::size_t specialization_count {1UZ};
+    if constexpr (buckets_of<Stage> != 0U)
+    {
+      specialization_entries[ specialization_count ] = {
+        .id    = fiat::buckets_constant_id,
+        .value = specialization_values[ fiat::buckets_constant_id ],
+      };
+      ++specialization_count;
+    }
+    if constexpr (companions_of<Stage> != 0U)
+    {
+      specialization_entries[ specialization_count ] = {
+        .id    = fiat::companions_constant_id,
+        .value = specialization_values[ fiat::companions_constant_id ],
+      };
+      ++specialization_count;
+    }
+    const auto specialization =
+      std::span<const specialization_constant> {specialization_entries}.first(
+        specialization_count);
 
     return make_compute_pipeline(
       device_.device(),
