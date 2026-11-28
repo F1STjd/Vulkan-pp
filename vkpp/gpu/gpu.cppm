@@ -27,6 +27,7 @@ export import vkpp.cstring_view;
 export import :recorder;
 export import :workspace;
 export import :execute;
+export import :zip;
 
 namespace vkpp::gpu
 {

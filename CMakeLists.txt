@@ -52,7 +52,8 @@ if(VKPP_WITH_GPU)
         vkpp/gpu/gpu.cppm
         vkpp/gpu/recorder.cppm
         vkpp/gpu/workspace.cppm
-        vkpp/gpu/execute.cppm)
+        vkpp/gpu/execute.cppm
+        vkpp/gpu/zip.cppm)
   target_compile_features(vkpp_gpu PUBLIC cxx_std_26)
   set_target_properties(vkpp_gpu PROPERTIES CXX_MODULE_STD ON)
   target_link_libraries(vkpp_gpu PUBLIC vkpp::vkpp fiat::fiat)
