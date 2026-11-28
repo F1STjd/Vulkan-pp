@@ -21,7 +21,7 @@ struct zipped_view
     sizeof...(Companions) <= 1UZ,
     "vkpp::gpu::zipped_view carries at most one companion");
 
-  const device_array<Key>                        keys;
+  const device_array<Key>&                       keys;
   std::tuple<const device_array<Companions>&...> companions;
 };
 

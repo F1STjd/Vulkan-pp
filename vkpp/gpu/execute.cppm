@@ -290,7 +290,7 @@ runtime_lanes_of(const std::array<fiat::graph_port, PortCount>& ports)
       std::ranges::find(identities, port.allocation_identity)));
     result.lane_of_port[ port_index ] = lane;
     result.element_bytes[ lane ] =
-      std::max(result.element_bytes[ lane ], port.element);
+      std::max(result.element_bytes[ lane ], port.element_bytes);
   }
   return result;
 }
@@ -485,7 +485,9 @@ validate_node_sizes(
     [ & ](const auto& entry) -> bool {
       const auto& [ size, required, port ] = entry;
       return port.region == fiat::graph_buffer_region::unbound ||
-             size == (required == 0U ? count : required);
+             (required != 0U
+                 ? size == required
+                 : port.bytes != 0UZ || size == count);
     });
 }
 
