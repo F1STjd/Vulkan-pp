@@ -281,11 +281,12 @@ validate_node_sizes(
     }()...,
   };
   const std::uint32_t count = port_counts.front();
-  return std::ranges::equal(
-    port_counts,
-    sizes,
-    [ & ](std::uint32_t size, std::uint32_t required) -> bool {
-      return size == (required == 0U ? count : required);
+  return std::ranges::all_of(
+    std::views::zip(port_counts, sizes, node.bound_ports),
+    [ & ](const auto& entry) -> bool {
+      const auto& [ size, required, port ] = entry;
+      return port.region == fiat::graph_buffer_region::unbound ||
+             size == (required == 0U ? count : required);
     });
 }
 

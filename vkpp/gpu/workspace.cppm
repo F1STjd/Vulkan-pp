@@ -177,7 +177,9 @@ resolve_graph_node_addresses(
   for (const auto port_index : std::views::indices(Node::port_count))
   {
     const auto& port = node.bound_ports[ port_index ];
-    if (port.region != fiat::graph_buffer_region::external)
+    if (
+      port.region != fiat::graph_buffer_region::external &&
+      port.region != fiat::graph_buffer_region::unbound)
     {
       result.ports[ port_index ] =
         available.address(to_workspace_region(port.region)) +
