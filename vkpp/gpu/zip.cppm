@@ -59,6 +59,52 @@ private:
   std::tuple<device_array<Companions>...> companions_;
 };
 
+export template<fiat::scalar Element>
+struct double_buffer
+{
+  std::size_t source_allocation {};
+  std::size_t exchange_allocation {};
+  std::size_t bytes {};
+
+  [[nodiscard]]
+  constexpr
+  auto
+  input(std::uint32_t pass, std::size_t identity) const
+    -> fiat::graph_buffer<Element>
+  {
+    const bool even_pass {pass % 2U == 0U};
+    return {
+      .identity = identity,
+      .allocation_identity = even_pass ? source_allocation : exchange_allocation,
+      .bytes = bytes,
+      .region =
+        even_pass
+          ? fiat::graph_buffer_region::external
+          : fiat::graph_buffer_region::ping_pong,
+      .initially_available = pass == 0U,
+    };
+  }
+
+  [[nodiscard]]
+  constexpr
+  auto
+  output(std::uint32_t pass, std::size_t identity) const
+    -> fiat::graph_buffer<Element>
+  {
+    const bool even_pass {pass % 2U == 0U};
+    return {
+      .identity = identity,
+      .allocation_identity = even_pass ? exchange_allocation : source_allocation,
+      .bytes = bytes,
+      .region =
+        even_pass
+          ? fiat::graph_buffer_region::ping_pong
+          : fiat::graph_buffer_region::external,
+      .initially_available = false,
+    };
+  }
+};
+
 export
 template<
   std::same_as<context> Context,
