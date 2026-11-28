@@ -372,8 +372,10 @@ record(
   constexpr auto external_count = external_allocation_count(ports);
 
   static_assert(
-    !has_ping_pong(graph),
-    "vkpp::gpu graph lowering does not support ping-pong buffers yet");
+    !graph.analysis.final_allocation ||
+      graph.analysis.final_allocation->region ==
+        fiat::graph_buffer_region::external,
+    "vkpp::gpu writes ping-pong results in place; use an even pass count");
   static_assert(
     sizeof...(Elements) == external_count,
     "vkpp::gpu graph lowering expects one device_array per external "
@@ -509,6 +511,10 @@ execute(
   -> std::expected<void, error_t>
 {
   constexpr auto graph = GraphSource {}();
+  static_assert(
+    !has_ping_pong(graph),
+    "this fiat graph uses ping-pong buffers; size a workspace with "
+    "vkpp::gpu::workspace_requirements, allocate it and call vkpp::gpu::run");
   static_assert(
     covers(default_workspace_sizes, graph.analysis.requirements),
     "this fiat graph exceeds the default workspace; allocate a workspace and "
