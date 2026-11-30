@@ -5,6 +5,7 @@ import vulkan;
 import fiat;
 
 import vkpp.error;
+import vkpp.integer;
 import :recorder;
 import :workspace;
 
@@ -337,7 +338,7 @@ fixed_port_layout(
     if (port.element_bytes != 0UZ)
     {
       layout.counts[ port_index ] =
-        static_cast<std::uint32_t>(port.bytes / port.element_bytes);
+        narrow<std::uint32_t>(port.bytes / port.element_bytes);
     }
   }
   return layout;
