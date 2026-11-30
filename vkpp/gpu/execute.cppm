@@ -438,6 +438,7 @@ validate_node_sizes(
   const std::array<std::uint32_t, ExternalCount>&  external_counts,
   const std::array<vk::DeviceSize, ExternalCount>& external_bytes,
   const graph_port_layout<PortCount>&              layout,
+  std::uint32_t                                    group_size,
   std::index_sequence<PortIndices...>) -> bool
 {
   constexpr auto graph = GraphSource {}();
@@ -480,15 +481,38 @@ validate_node_sizes(
       }
     }()...,
   };
-  const std::uint32_t count = port_counts.front();
+  const std::uint32_t     count   = port_counts.front();
+  constexpr std::uint32_t buckets = [] -> std::uint32_t {
+    if constexpr (requires { stage_type::buckets; })
+    {
+      return stage_type::buckets;
+    }
+    else
+    {
+      return 0U;
+    }
+  }();
+  const vk::DeviceSize minimum_table_bytes = std::saturating_mul(
+    std::saturating_mul(
+      vk::DeviceSize {buckets},
+      vk::DeviceSize {divide_rounding_up(count, group_size)}),
+    vk::DeviceSize {sizeof(std::uint32_t)});
   return std::ranges::all_of(
     std::views::zip(port_counts, sizes, node.bound_ports),
     [ & ](const auto& entry) -> bool {
       const auto& [ size, required, port ] = entry;
-      return port.region == fiat::graph_buffer_region::unbound ||
-             (required != 0U
-                 ? size == required
-                 : port.bytes != 0UZ || size == count);
+      if (port.region == fiat::graph_buffer_region::unbound) { return true; }
+      if (
+        buckets != 0U &&
+        port.region == fiat::graph_buffer_region::table &&
+        required == 0U &&
+        vk::DeviceSize {port.bytes} < minimum_table_bytes)
+      {
+        return false;
+      }
+      return required != 0U
+               ? size == required
+               : port.bytes != 0UZ || size == count;
     });
 }
 
@@ -640,6 +664,7 @@ record(
         external_counts,
         external_bytes,
         layout,
+        context.group_size(),
         std::make_index_sequence<
           std::tuple_element_t<NodeIndices, decltype(graph.nodes)>::port_count
         > {}) &&
