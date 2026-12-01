@@ -137,26 +137,6 @@ record_chunks(
 
 static_assert(divide_rounding_up(0xFF'FF'FF'FFU, 256U) == 0x1'00'00'00U);
 
-[[nodiscard]]
-inline
-auto
-check_distinct_addresses(std::span<const std::uint64_t> addresses)
-  -> std::expected<void, error_t>
-{
-  for (const auto position : std::views::indices(addresses.size()))
-  {
-    if (
-      std::ranges::contains(
-        addresses.subspan(position + 1UZ), addresses[ position ]))
-    {
-      return std::unexpected {
-        make_app_error(app_error_code::invalid_data_size),
-      };
-    }
-  }
-  return {};
-}
-
 template<class Ports>
 struct port_traits;
 
@@ -327,32 +307,19 @@ record_kernel(
         return view.device_address();
       })...,
   };
-  constexpr auto accesses = stage_ports<Element, Stage>::accesses;
-  constexpr bool every_port_distinct =
-    Stage::kind == fiat::stage_class::permute ||
-    std::ranges::contains(accesses, fiat::port_access::read_write);
-  port_addresses<Element, Stage> addresses {};
-  port_addresses<Element, Stage> written {};
-  std::size_t                    written_count {};
-  for (const auto port_index : std::views::indices(bound.size()))
-  {
-    if (!bound[ port_index ])
-    {
-      return std::unexpected {bound[ port_index ].error()};
-    }
-    addresses[ port_index ] = *bound[ port_index ];
-    if (every_port_distinct || accesses[ port_index ] != fiat::port_access::read)
-    {
-      written[ written_count++ ] = addresses[ port_index ];
-    }
-  }
   if (
-    auto distinct =
-      check_distinct_addresses(std::span {written}.first(written_count));
-    !distinct)
+    const auto failed = std::ranges::find_if(
+      bound, [](const auto& address) -> bool { return !address.has_value(); });
+    !failed)
   {
-    return std::unexpected {distinct.error()};
+    return std::unexpected {failed->error()};
   }
+
+  port_addresses<Element, Stage> addresses {};
+  std::ranges::transform(
+    bound, addresses.begin(), [](const auto& address) -> std::uint64_t {
+      return *address;
+    });
   std::ranges::copy(
     regions, std::span {addresses}.last(regions.size()).begin());
 

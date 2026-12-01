@@ -1121,12 +1121,6 @@ record(
   const auto output_view = output.addressed_view(context.device());
   if (!output_view) { return std::unexpected {output_view.error()}; }
 
-  const std::array written {output_view->device_address()};
-  if (auto distinct = check_distinct_addresses(written); !distinct)
-  {
-    return distinct;
-  }
-
   const port_addresses<Element, Stage> addresses {
     source_view->device_address(),
     output_view->device_address(),
