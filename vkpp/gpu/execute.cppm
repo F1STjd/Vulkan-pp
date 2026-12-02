@@ -359,7 +359,10 @@ graph_port_layout_of(
   constexpr auto ports      = flattened_ports(graph.nodes);
   constexpr auto fixed      = fixed_port_layout(graph.analysis, ports);
   constexpr auto lane_count = runtime_lane_set_of(ports).count;
-  if constexpr (lane_count == 0UZ) { return fixed; }
+  if constexpr (lane_count == 0UZ)
+  {
+    return graph_port_layout<PortCount> {fixed};
+  }
   else
   {
     constexpr auto node_count  = std::tuple_size_v<decltype(graph.nodes)>;
