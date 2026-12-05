@@ -52,8 +52,9 @@ find_path(VMA_C_INCLUDE_DIR
 
 if(NOT VMA_C_INCLUDE_DIR)
   message(FATAL_ERROR
-    "VMA C header (vk_mem_alloc.h) not found. Install the MSYS2 package "
-    "mingw-w64-x86_64-vulkan-memory-allocator, or set VMA_C_INCLUDE_DIR.")
+    "VMA C header (vk_mem_alloc.h) not found. Install the Vulkan Memory Allocator "
+    "development package (MSYS2: mingw-w64-x86_64-vulkan-memory-allocator), "
+    "or set VMA_C_INCLUDE_DIR.")
 endif()
 
 # ============================================================================
