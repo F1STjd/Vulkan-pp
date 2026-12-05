@@ -17,9 +17,9 @@ find_program(
   DOC "Slang shader compiler (scoop: slang, or Vulkan SDK)")
 
 if(NOT SLANGC_EXECUTABLE)
-  message(FATAL_ERROR
-    "slangc not found. Install with: scoop install slang\n"
-    "Or unpack from https://github.com/shader-slang/slang/releases")
+  message(WARNING
+    "slangc not found; Slang shaders will not compile. Install slangc or set  VULKAN_SDK, "
+    "or unpack from https://github.com/shader-slang/slang/releases")
 endif()
 
 find_program(
@@ -36,9 +36,11 @@ endif()
 
 add_library(Tutorial::stb ALIAS PkgConfig::stb)
 
-add_executable(Slang::slangc IMPORTED GLOBAL)
-set_target_properties(Slang::slangc PROPERTIES
-  IMPORTED_LOCATION "${SLANGC_EXECUTABLE}")
+if(SLANGC_EXECUTABLE)
+  add_executable(Slang::slangc IMPORTED GLOBAL)
+  set_target_properties(Slang::slangc PROPERTIES
+    IMPORTED_LOCATION "${SLANGC_EXECUTABLE}")
+endif()
 
 if(GLSLANG_VALIDATOR_EXECUTABLE)
   add_executable(glslang::validator IMPORTED GLOBAL)
