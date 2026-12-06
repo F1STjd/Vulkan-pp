@@ -153,7 +153,21 @@ template<fiat::scalar Element, class Stage>
   requires fiat::archetype_stage<Stage, Element>
 struct kernel_traits<Element, Stage>
 {
-  static constexpr auto       words = fiat::compile<Element>(Stage {});
+  static constexpr auto words =
+    fiat::compile<Element, Stage, fiat::collective_method::workgroup>(Stage {});
+  static constexpr auto subgroup_words = [] consteval -> auto {
+    if constexpr (
+      fiat::supports_subgroup_collective(Stage::skeleton) &&
+      Stage::schedule.collective != fiat::collective_method::workgroup)
+    {
+      return fiat::compile<Element, Stage, fiat::collective_method::subgroup>(
+        Stage {});
+    }
+    else
+    {
+      return std::array<std::uint32_t, 0UZ> {};
+    }
+  }();
   static constexpr std::array entries =
     []<std::size_t... Index>(std::index_sequence<Index...>) {
       return std::array<std::string_view, sizeof...(Index)> {
@@ -284,13 +298,126 @@ template<class Stage>
   requires requires { Stage::companions; }
 inline constexpr std::uint32_t companions_of<Stage> {Stage::companions};
 
+export struct collective_selection
+{
+  fiat::collective_method method {fiat::collective_method::workgroup};
+  vk::PipelineShaderStageCreateFlags stage_flags {};
+};
+
+export constexpr
+auto
+can_use_subgroup_collective(
+  const compute_capabilities& capabilities,
+  std::uint32_t               group_size,
+  fiat::skeleton_kind         skeleton) noexcept -> bool
+{
+  if (!fiat::supports_subgroup_collective(skeleton)) { return false; }
+  const bool compute_subgroups =
+    (capabilities.subgroup_stages & vk::ShaderStageFlagBits::eCompute) ==
+    vk::ShaderStageFlagBits::eCompute;
+  if (!compute_subgroups || !capabilities.subgroup_uniform_control_flow)
+  {
+    return false;
+  }
+  if (skeleton == fiat::skeleton_kind::reduce)
+  {
+    constexpr vk::SubgroupFeatureFlags required {
+      vk::SubgroupFeatureFlagBits::eBasic |
+        vk::SubgroupFeatureFlagBits::eShuffle,
+    };
+    return (capabilities.subgroup_operations & required) == required &&
+           capabilities.compute_full_subgroups &&
+           capabilities.maximum_subgroup_size != 0U &&
+           group_size != 0U &&
+           (group_size % capabilities.maximum_subgroup_size) == 0U;
+  }
+  if (
+    skeleton == fiat::skeleton_kind::inclusive_scan ||
+    skeleton == fiat::skeleton_kind::exclusive_scan)
+  {
+    constexpr vk::SubgroupFeatureFlags required {
+      vk::SubgroupFeatureFlagBits::eBasic |
+        vk::SubgroupFeatureFlagBits::eShuffle |
+        vk::SubgroupFeatureFlagBits::eShuffleRelative,
+    };
+    return (capabilities.subgroup_operations & required) == required &&
+           capabilities.compute_full_subgroups &&
+           capabilities.maximum_subgroup_size != 0U &&
+           group_size != 0U &&
+           (group_size % capabilities.maximum_subgroup_size) == 0U;
+  }
+  constexpr vk::SubgroupFeatureFlags required {
+    vk::SubgroupFeatureFlagBits::eBasic | vk::SubgroupFeatureFlagBits::eBallot,
+  };
+  return (capabilities.subgroup_operations & required) == required;
+}
+
+export constexpr
+auto
+select_collective_method(
+  const compute_capabilities& capabilities,
+  std::uint32_t               group_size,
+  fiat::skeleton_kind         skeleton) noexcept -> fiat::collective_method
+{
+  return can_use_subgroup_collective(capabilities, group_size, skeleton)
+           ? fiat::collective_method::subgroup
+           : fiat::collective_method::workgroup;
+}
+
+export constexpr
+auto
+resolve_collective_selection(
+  const compute_capabilities&            capabilities,
+  std::uint32_t                          group_size,
+  fiat::skeleton_kind                    skeleton,
+  std::optional<fiat::collective_method> requested) noexcept
+  -> std::expected<collective_selection, error_t>
+{
+  const fiat::collective_method chosen = requested.value_or(
+    select_collective_method(capabilities, group_size, skeleton));
+  if (chosen == fiat::collective_method::workgroup)
+  {
+    return collective_selection {
+      .method = fiat::collective_method::workgroup,
+      .stage_flags {},
+    };
+  }
+  if (!can_use_subgroup_collective(capabilities, group_size, skeleton))
+  {
+    return std::unexpected {
+      make_app_error(app_error_code::feature_not_supported),
+    };
+  }
+  const bool needs_full_subgroups =
+    skeleton == fiat::skeleton_kind::reduce ||
+    skeleton == fiat::skeleton_kind::inclusive_scan ||
+    skeleton == fiat::skeleton_kind::exclusive_scan;
+  return collective_selection {
+    .method = fiat::collective_method::subgroup,
+    .stage_flags =
+      needs_full_subgroups
+        ? vk::PipelineShaderStageCreateFlagBits::eRequireFullSubgroups
+        : vk::PipelineShaderStageCreateFlags {},
+  };
+}
+
+template<class Stage>
+inline constexpr std::optional<fiat::collective_method>
+  collective_request_of {};
+
+template<class Stage>
+  requires requires { Stage::schedule.collective; }
+inline constexpr std::optional<fiat::collective_method>
+  collective_request_of<Stage> {Stage::schedule.collective};
+
 struct cached_kernel
 {
-  std::uint64_t                  fingerprint {};
-  std::string_view               entry {};
-  std::span<const std::uint32_t> words {};
-  std::array<std::uint32_t, 3UZ> specialization {};
-  compute_pipeline               pipeline {};
+  std::uint64_t                          fingerprint {};
+  std::string_view                       entry {};
+  std::span<const std::uint32_t>         words {};
+  std::array<std::uint32_t, 3UZ>         specialization {};
+  std::optional<fiat::collective_method> collective {};
+  compute_pipeline                       pipeline {};
 };
 
 export class context
@@ -342,6 +469,8 @@ public:
     constexpr std::span<const std::uint32_t> words {traits::words};
     constexpr std::uint64_t    fingerprint = fiat::fingerprint(traits::words);
     constexpr std::string_view entry       = traits::entries[ EntryIndex ];
+    constexpr std::optional<fiat::collective_method> collective =
+      collective_request_of<Stage>;
     const std::array<std::uint32_t, 3UZ> specialization_values {
       group_size_,
       buckets_of<Stage>,
@@ -353,9 +482,29 @@ public:
         return cached.fingerprint == fingerprint &&
                cached.entry == entry &&
                cached.specialization == specialization_values &&
+               cached.collective == collective &&
                std::ranges::equal(cached.words, words);
       });
     if (found != kernels_.end()) { return std::cref(found->pipeline); }
+
+    collective_selection selection {};
+    if constexpr (requires { traits::subgroup_words; })
+    {
+      const auto resolved = resolve_collective_selection(
+        capabilities(), group_size_, Stage::skeleton, collective);
+      if (!resolved) { return std::unexpected {resolved.error()}; }
+      selection = *resolved;
+    }
+    const auto module_words = [ & ] -> std::span<const std::uint32_t> {
+      if constexpr (requires { traits::subgroup_words; })
+      {
+        if (selection.method == fiat::collective_method::subgroup)
+        {
+          return traits::subgroup_words;
+        }
+      }
+      return words;
+    }();
 
     std::array<specialization_constant, 3UZ> specialization_entries {
       specialization_constant {
@@ -390,9 +539,10 @@ public:
         .push_constant_size = static_cast<std::uint32_t>(traits::push_size),
       },
       {
-        .words          = words,
+        .words          = module_words,
         .entry          = cstring_view {entry},
         .specialization = specialization,
+        .stage_flags    = selection.stage_flags,
       },
       cache_.get(),
       diagnostics_)
@@ -404,6 +554,7 @@ public:
             .entry          = entry,
             .words          = words,
             .specialization = specialization_values,
+            .collective     = collective,
             .pipeline       = std::move(created),
           });
           return std::cref(kernels_.back().pipeline);
@@ -1342,6 +1493,24 @@ operator |(
   const array_pipeline<Element, Stage>& current,
   fiat::transform_stage<Next>           next)
 { return current.source() | (current.stage() | std::move(next)); }
+
+export
+template<fiat::scalar Element, class Stage, fiat::collective_path Path>
+  requires requires(Stage stage, Path path) { stage | path; }
+[[nodiscard]]
+auto
+operator |(const sink_pipeline<Element, Stage>& current, Path path)
+{ return current.source() | (current.stage() | path); }
+
+export
+template<fiat::scalar Element, class Stage, fiat::collective_path Path>
+  requires (
+    Stage::kind == fiat::stage_class::scan &&
+    requires(Stage stage, Path path) { stage | path; })
+[[nodiscard]]
+auto
+operator |(const array_pipeline<Element, Stage>& current, Path path)
+{ return current.source() | (current.stage() | path); }
 
 export
 template<fiat::scalar Element, class Stage>
