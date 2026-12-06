@@ -36,6 +36,7 @@ export struct compute_shader
   std::span<const std::uint32_t>           words {};
   cstring_view                             entry {"compute_main"};
   std::span<const specialization_constant> specialization {};
+  vk::PipelineShaderStageCreateFlags       stage_flags {};
 };
 
 [[nodiscard]]
@@ -157,13 +158,16 @@ make_compute_pipeline(
               -> std::expected<compute_pipeline, error_t> {
               const vk::ComputePipelineCreateInfo compute_pipeline_info {
                 .stage =
-                  {.stage   = vk::ShaderStageFlagBits::eCompute,
+                  {
+                    .flags  = shader.stage_flags,
+                    .stage  = vk::ShaderStageFlagBits::eCompute,
                     .module = *module,
                     .pName  = shader.entry.c_str(),
                     .pSpecializationInfo =
                       shader.specialization.empty()
                         ? nullptr
-                        : &specialization_info},
+                        : &specialization_info,
+                  },
                 .layout = *layout,
               };
 
@@ -230,6 +234,7 @@ make_compute_pipeline(
           .stage =
             {
               .pNext  = &mapping,
+              .flags  = shader.stage_flags,
               .stage  = vk::ShaderStageFlagBits::eCompute,
               .module = *module,
               .pName  = shader.entry.c_str(),
