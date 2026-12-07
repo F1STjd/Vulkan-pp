@@ -315,10 +315,22 @@ export struct collective_selection
 
 export constexpr
 auto
+subgroup_slots(
+  const compute_capabilities& capabilities, std::uint32_t group_size) noexcept
+  -> std::uint32_t
+{
+  return capabilities.minimum_subgroup_size != 0U
+           ? group_size / capabilities.minimum_subgroup_size
+           : 0U;
+}
+
+export constexpr
+auto
 can_use_subgroup_collective(
   const compute_capabilities& capabilities,
   std::uint32_t               group_size,
-  fiat::skeleton_kind         skeleton) noexcept -> bool
+  fiat::skeleton_kind         skeleton,
+  std::uint32_t               buckets = 0U) noexcept -> bool
 {
   if (!fiat::supports_subgroup_collective(skeleton)) { return false; }
   const bool compute_subgroups =
@@ -355,6 +367,25 @@ can_use_subgroup_collective(
            group_size != 0U &&
            (group_size % capabilities.maximum_subgroup_size) == 0U;
   }
+  if (skeleton == fiat::skeleton_kind::stable_scatter)
+  {
+    constexpr vk::SubgroupFeatureFlags required {
+      vk::SubgroupFeatureFlagBits::eBasic | vk::SubgroupFeatureFlagBits::eBallot,
+    };
+    const std::uint64_t shared_bytes {
+      std::uint64_t {subgroup_slots(capabilities, group_size)} *
+        buckets *
+        sizeof(std::uint32_t),
+    };
+
+    return (capabilities.subgroup_operations & required) == required &&
+           capabilities.compute_full_subgroups &&
+           capabilities.maximum_subgroup_size != 0U &&
+           group_size != 0U &&
+           (group_size % capabilities.maximum_subgroup_size) == 0U &&
+           shared_bytes != 0U &&
+           shared_bytes <= capabilities.maximum_shared_memory_size;
+  }
   constexpr vk::SubgroupFeatureFlags required {
     vk::SubgroupFeatureFlagBits::eBasic | vk::SubgroupFeatureFlagBits::eBallot,
   };
@@ -366,9 +397,10 @@ auto
 select_collective_method(
   const compute_capabilities& capabilities,
   std::uint32_t               group_size,
-  fiat::skeleton_kind         skeleton) noexcept -> fiat::collective_method
+  fiat::skeleton_kind         skeleton,
+  std::uint32_t               buckets = 0U) noexcept -> fiat::collective_method
 {
-  return can_use_subgroup_collective(capabilities, group_size, skeleton)
+  return can_use_subgroup_collective(capabilities, group_size, skeleton, buckets)
            ? fiat::collective_method::subgroup
            : fiat::collective_method::workgroup;
 }
@@ -379,11 +411,12 @@ resolve_collective_selection(
   const compute_capabilities&            capabilities,
   std::uint32_t                          group_size,
   fiat::skeleton_kind                    skeleton,
+  std::uint32_t                          buckets,
   std::optional<fiat::collective_method> requested) noexcept
   -> std::expected<collective_selection, error_t>
 {
   const fiat::collective_method chosen = requested.value_or(
-    select_collective_method(capabilities, group_size, skeleton));
+    select_collective_method(capabilities, group_size, skeleton, buckets));
   if (chosen == fiat::collective_method::workgroup)
   {
     return collective_selection {
@@ -391,7 +424,7 @@ resolve_collective_selection(
       .stage_flags {},
     };
   }
-  if (!can_use_subgroup_collective(capabilities, group_size, skeleton))
+  if (!can_use_subgroup_collective(capabilities, group_size, skeleton, buckets))
   {
     return std::unexpected {
       make_app_error(app_error_code::feature_not_supported),
@@ -400,7 +433,8 @@ resolve_collective_selection(
   const bool needs_full_subgroups =
     skeleton == fiat::skeleton_kind::reduce ||
     skeleton == fiat::skeleton_kind::inclusive_scan ||
-    skeleton == fiat::skeleton_kind::exclusive_scan;
+    skeleton == fiat::skeleton_kind::exclusive_scan ||
+    skeleton == fiat::skeleton_kind::stable_scatter;
   return collective_selection {
     .method = fiat::collective_method::subgroup,
     .stage_flags =
@@ -408,6 +442,22 @@ resolve_collective_selection(
         ? vk::PipelineShaderStageCreateFlagBits::eRequireFullSubgroups
         : vk::PipelineShaderStageCreateFlags {},
   };
+}
+
+template<class Stage>
+constexpr
+auto
+slots_of(const compute_capabilities& capabilities, std::uint32_t group_size)
+  -> std::uint32_t
+{
+  if constexpr (requires { Stage::skeleton; })
+  {
+    if constexpr (Stage::skeleton == fiat::skeleton_kind::stable_scatter)
+    {
+      return subgroup_slots(capabilities, group_size);
+    }
+  }
+  return 0U;
 }
 
 template<class Stage>
@@ -486,7 +536,7 @@ public:
       buckets_of<Stage>,
       companions_of<Stage>,
       items_of<Stage>,
-      0U,
+      slots_of<Stage>(capabilities(), group_size),
     };
 
     const auto found = std::ranges::find_if(
@@ -510,7 +560,11 @@ public:
     if constexpr (requires { traits::subgroup_words; })
     {
       const auto resolved = resolve_collective_selection(
-        capabilities(), group_size, Stage::skeleton, collective);
+        capabilities(),
+        group_size,
+        Stage::skeleton,
+        buckets_of<Stage>,
+        collective);
       if (!resolved) { return std::unexpected {resolved.error()}; }
       selection = *resolved;
     }
@@ -553,6 +607,16 @@ public:
       specialization_entries[ specialization_count ] = {
         .id    = fiat::items_constant_id,
         .value = specialization_values[ fiat::items_constant_id ],
+      };
+      ++specialization_count;
+    }
+    if (
+      selection.method == fiat::collective_method::subgroup &&
+      specialization_values[ fiat::subgroup_slots_constant_id ] != 0U)
+    {
+      specialization_entries[ specialization_count ] = {
+        .id    = fiat::subgroup_slots_constant_id,
+        .value = specialization_values[ fiat::subgroup_slots_constant_id ],
       };
       ++specialization_count;
     }
