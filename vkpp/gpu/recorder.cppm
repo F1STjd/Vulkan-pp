@@ -109,6 +109,27 @@ submit_and_wait(Context& context, Record&& record)
     });
 }
 
+template<class Stage>
+constexpr
+auto
+stage_group_size(std::uint32_t context_group_size) noexcept -> std::uint32_t
+{
+  if constexpr (requires { Stage::schedule.group_size; })
+  {
+    if (Stage::schedule.group_size != 0U) { return Stage::schedule.group_size; }
+  }
+  return context_group_size;
+}
+
+template<class Stage>
+constexpr
+auto
+stage_tile_size(std::uint32_t context_group_size) noexcept -> std::uint32_t
+{
+  return stage_group_size<Stage>(context_group_size) *
+         Stage::schedule.items_per_invocation;
+}
+
 template<std::same_as<context> Context, std::invocable<std::uint32_t> MakePush>
 void
 record_chunks(
@@ -116,13 +137,13 @@ record_chunks(
   const Context&           context,
   const compute_pipeline&  compute,
   std::uint32_t            count,
+  std::uint32_t            tile_size,
   MakePush&&               make_push)
 {
   command_buffer.bindPipeline(
     vk::PipelineBindPoint::eCompute, *compute.pipeline());
-  const std::uint32_t group_size = context.group_size();
-  const auto          stride     = static_cast<std::uint32_t>(std::min(
-    std::uint64_t {context.max_group_count()} * group_size,
+  const auto stride = static_cast<std::uint32_t>(std::min(
+    std::uint64_t {context.max_group_count()} * tile_size,
     std::uint64_t {count}));
   for (
     const auto first : std::views::indices(count) | std::views::stride(stride))
@@ -131,7 +152,7 @@ record_chunks(
     const auto elements      = std::min(count - first_element, stride);
     push_compute<descriptor_table_backend::classic>(
       command_buffer, compute, make_push(first_element));
-    dispatch(command_buffer, divide_rounding_up(elements, group_size));
+    dispatch(command_buffer, divide_rounding_up(elements, tile_size));
   }
 }
 
@@ -257,7 +278,12 @@ record_kernel(
     auto kernel = context.template kernel<Element, Stage>();
     if (!kernel) { return std::unexpected {kernel.error()}; }
     record_chunks(
-      command_buffer, context, kernel->get(), count, [ & ](std::uint32_t first) {
+      command_buffer,
+      context,
+      kernel->get(),
+      count,
+      stage_tile_size<Stage>(context.group_size()),
+      [ & ](std::uint32_t first) {
         words[ word_at(layout.first_offset()) ] = first;
         return words;
       });

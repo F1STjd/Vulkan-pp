@@ -498,7 +498,8 @@ validate_node_sizes(
   const vk::DeviceSize minimum_table_bytes = std::saturating_mul(
     std::saturating_mul(
       vk::DeviceSize {buckets},
-      vk::DeviceSize {divide_rounding_up(count, group_size)}),
+      vk::DeviceSize {divide_rounding_up(
+        count, stage_tile_size<stage_type>(group_size))}),
     vk::DeviceSize {sizeof(std::uint32_t)});
   return std::ranges::all_of(
     std::views::zip(port_counts, sizes, node.bound_ports),

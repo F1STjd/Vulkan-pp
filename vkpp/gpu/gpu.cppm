@@ -298,6 +298,15 @@ template<class Stage>
   requires requires { Stage::companions; }
 inline constexpr std::uint32_t companions_of<Stage> {Stage::companions};
 
+template<class Stage>
+inline constexpr std::uint32_t items_of {};
+
+template<class Stage>
+  requires (fiat::supports_tiling(Stage::skeleton))
+inline constexpr std::uint32_t items_of<Stage> {
+  Stage::schedule.items_per_invocation,
+};
+
 export struct collective_selection
 {
   fiat::collective_method method {fiat::collective_method::workgroup};
@@ -415,7 +424,7 @@ struct cached_kernel
   std::uint64_t                          fingerprint {};
   std::string_view                       entry {};
   std::span<const std::uint32_t>         words {};
-  std::array<std::uint32_t, 3UZ>         specialization {};
+  std::array<std::uint32_t, 5UZ>         specialization {};
   std::optional<fiat::collective_method> collective {};
   compute_pipeline                       pipeline {};
 };
@@ -471,10 +480,13 @@ public:
     constexpr std::string_view entry       = traits::entries[ EntryIndex ];
     constexpr std::optional<fiat::collective_method> collective =
       collective_request_of<Stage>;
-    const std::array<std::uint32_t, 3UZ> specialization_values {
-      group_size_,
+    const std::uint32_t group_size = stage_group_size<Stage>(group_size_);
+    const std::array<std::uint32_t, 5UZ> specialization_values {
+      group_size,
       buckets_of<Stage>,
       companions_of<Stage>,
+      items_of<Stage>,
+      0U,
     };
 
     const auto found = std::ranges::find_if(
@@ -487,11 +499,18 @@ public:
       });
     if (found != kernels_.end()) { return std::cref(found->pipeline); }
 
+    if (group_size > capabilities().maximum_workgroup_size[ 0 ])
+    {
+      return std::unexpected {
+        make_app_error(app_error_code::feature_not_supported),
+      };
+    }
+
     collective_selection selection {};
     if constexpr (requires { traits::subgroup_words; })
     {
       const auto resolved = resolve_collective_selection(
-        capabilities(), group_size_, Stage::skeleton, collective);
+        capabilities(), group_size, Stage::skeleton, collective);
       if (!resolved) { return std::unexpected {resolved.error()}; }
       selection = *resolved;
     }
@@ -506,7 +525,7 @@ public:
       return words;
     }();
 
-    std::array<specialization_constant, 3UZ> specialization_entries {
+    std::array<specialization_constant, 5UZ> specialization_entries {
       specialization_constant {
         .id    = fiat::group_size_constant_id,
         .value = specialization_values[ fiat::group_size_constant_id ],
@@ -526,6 +545,14 @@ public:
       specialization_entries[ specialization_count ] = {
         .id    = fiat::companions_constant_id,
         .value = specialization_values[ fiat::companions_constant_id ],
+      };
+      ++specialization_count;
+    }
+    if constexpr (items_of<Stage> != 0U)
+    {
+      specialization_entries[ specialization_count ] = {
+        .id    = fiat::items_constant_id,
+        .value = specialization_values[ fiat::items_constant_id ],
       };
       ++specialization_count;
     }
@@ -1380,7 +1407,12 @@ record(
   const auto arguments = pack_arguments<0UZ>(computation.arguments());
 
   record_chunks(
-    command_buffer, context, kernel->get(), count, [ & ](std::uint32_t first) {
+    command_buffer,
+    context,
+    kernel->get(),
+    count,
+    context.group_size(),
+    [ & ](std::uint32_t first) {
       return fiat::detail::foreach_push {
         .base      = *base,
         .unused    = 0U,
