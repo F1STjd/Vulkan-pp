@@ -51,7 +51,7 @@ if(VKPP_WITH_GPU)
   FetchContent_Declare(
     fiat
     GIT_REPOSITORY https://github.com/F1STjd/fiat.git
-    GIT_TAG        fc74838a5889fd53bd9a6614dc80c91b9d992a1c)
+    GIT_TAG        e3b042ce5fc38fa2801bcce997b25046d6ec2281)
   set(FIAT_BUILD_EXAMPLES OFF CACHE BOOL "" FORCE)
   FetchContent_MakeAvailable(fiat)
 
