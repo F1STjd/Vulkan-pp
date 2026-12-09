@@ -153,15 +153,58 @@ template<fiat::scalar Element, class Stage>
   requires fiat::archetype_stage<Stage, Element>
 struct kernel_traits<Element, Stage>
 {
-  static constexpr auto words =
-    fiat::compile<Element, Stage, fiat::collective_method::workgroup>(Stage {});
+  static constexpr auto words = fiat::compile<
+    Element,
+    Stage,
+    fiat::collective_method::workgroup,
+    Stage::schedule.scan.value_or(fiat::scan_method::reduce_then_scan)
+  >(Stage {});
   static constexpr auto subgroup_words = [] consteval -> auto {
     if constexpr (
       fiat::supports_subgroup_collective(Stage::skeleton) &&
       Stage::schedule.collective != fiat::collective_method::workgroup)
     {
-      return fiat::compile<Element, Stage, fiat::collective_method::subgroup>(
-        Stage {});
+      return fiat::compile<
+        Element,
+        Stage,
+        fiat::collective_method::subgroup,
+        Stage::schedule.scan.value_or(fiat::scan_method::reduce_then_scan)
+      >(Stage {});
+    }
+    else
+    {
+      return std::array<std::uint32_t, 0UZ> {};
+    }
+  }();
+  static constexpr auto chained_words = [] consteval -> auto {
+    if constexpr (
+      fiat::supports_chained_scan(Stage::skeleton) &&
+      !Stage::schedule.scan.has_value())
+    {
+      return fiat::compile<
+        Element,
+        Stage,
+        fiat::collective_method::workgroup,
+        fiat::scan_method::chained_scan
+      >(Stage {});
+    }
+    else
+    {
+      return std::array<std::uint32_t, 0UZ> {};
+    }
+  }();
+  static constexpr auto chained_subgoup_words = [] consteval -> auto {
+    if constexpr (
+      fiat::supports_chained_scan(Stage::skeleton) &&
+      !Stage::schedule.scan.has_value() &&
+      Stage::schedule.collective != fiat::collective_method::workgroup)
+    {
+      return fiat::compile<
+        Element,
+        Stage,
+        fiat::collective_method::subgroup,
+        fiat::scan_method::chained_scan
+      >(Stage {});
     }
     else
     {
@@ -469,13 +512,23 @@ template<class Stage>
 inline constexpr std::optional<fiat::collective_method>
   collective_request_of<Stage> {Stage::schedule.collective};
 
+template<class Stage>
+inline constexpr std::optional<fiat::scan_method> scan_request_of {};
+
+template<class Stage>
+  requires requires { Stage::schedule.scan; }
+inline constexpr std::optional<fiat::scan_method> scan_request_of<Stage> {
+  Stage::schedule.scan
+};
+
 struct cached_kernel
 {
   std::uint64_t                          fingerprint {};
   std::string_view                       entry {};
   std::span<const std::uint32_t>         words {};
-  std::array<std::uint32_t, 5UZ>         specialization {};
+  std::array<std::uint32_t, 6UZ>         specialization {};
   std::optional<fiat::collective_method> collective {};
+  std::optional<fiat::scan_method>       scan {};
   compute_pipeline                       pipeline {};
 };
 
@@ -518,36 +571,38 @@ public:
     requires fiat::scalar<Element> || fiat::soa_element<Element>
   [[nodiscard]]
   auto
-  kernel()
+  kernel(std::optional<fiat::scan_method> effective_scan = std::nullopt)
     -> std::expected<std::reference_wrapper<const compute_pipeline>, error_t>
   {
     using traits = kernel_traits<Element, Stage>;
     static_assert(
       EntryIndex < traits::entries.size(),
       "this kernel has no entry point with that index");
-    constexpr std::span<const std::uint32_t> words {traits::words};
-    constexpr std::uint64_t    fingerprint = fiat::fingerprint(traits::words);
-    constexpr std::string_view entry       = traits::entries[ EntryIndex ];
+    constexpr std::optional<fiat::scan_method> scan_request =
+      scan_request_of<Stage>;
+    const fiat::scan_method resolved_scan = [ & ] -> fiat::scan_method {
+      if constexpr (requires { Stage::skeleton; })
+      {
+        if constexpr (fiat::supports_chained_scan(Stage::skeleton))
+        {
+          return effective_scan.value_or(
+            scan_request.value_or(select_scan_method(
+              device_.selected_capabilities(),
+              Stage::schedule.items_per_invocation)));
+        }
+      }
+      return fiat::scan_method::reduce_then_scan;
+    }();
+    constexpr cstring_view stage_entry {traits::entries[ EntryIndex ]};
+    constexpr cstring_view chained_entry {traits::chained_scan_entry};
+    const cstring_view     entry_name =
+      resolved_scan == fiat::scan_method::chained_scan
+        ? chained_entry
+        : stage_entry;
+    const std::string_view entry {entry_name.data(), entry_name.size()};
     constexpr std::optional<fiat::collective_method> collective =
       collective_request_of<Stage>;
     const std::uint32_t group_size = stage_group_size<Stage>(group_size_);
-    const std::array<std::uint32_t, 5UZ> specialization_values {
-      group_size,
-      buckets_of<Stage>,
-      companions_of<Stage>,
-      items_of<Stage>,
-      slots_of<Stage>(capabilities(), group_size),
-    };
-
-    const auto found = std::ranges::find_if(
-      kernels_, [ & ](const cached_kernel& cached) -> bool {
-        return cached.fingerprint == fingerprint &&
-               cached.entry == entry &&
-               cached.specialization == specialization_values &&
-               cached.collective == collective &&
-               std::ranges::equal(cached.words, words);
-      });
-    if (found != kernels_.end()) { return std::cref(found->pipeline); }
 
     if (group_size > capabilities().maximum_workgroup_size[ 0 ])
     {
@@ -571,15 +626,53 @@ public:
     const auto module_words = [ & ] -> std::span<const std::uint32_t> {
       if constexpr (requires { traits::subgroup_words; })
       {
+        if constexpr (fiat::supports_chained_scan(Stage::skeleton))
+        {
+          if (
+            resolved_scan == fiat::scan_method::chained_scan &&
+            !scan_request.has_value())
+          {
+            return selection.method == fiat::collective_method::subgroup
+                     ? std::span<
+                         const std::uint32_t
+                       > {traits::chained_subgroup_words}
+                     : std::span<const std::uint32_t> {traits::chained_words};
+          }
+        }
         if (selection.method == fiat::collective_method::subgroup)
         {
           return traits::subgroup_words;
         }
       }
-      return words;
+      return traits::words;
     }();
 
-    std::array<specialization_constant, 5UZ> specialization_entries {
+    const std::uint64_t fingerprint = fiat::fingerprint(module_words);
+    const std::uint32_t spin_limit =
+      resolved_scan == fiat::scan_method::chained_scan
+        ? device_.selected_capabilities().chained_scan_spin_limit
+        : 0U;
+    const std::array<std::uint32_t, 6UZ> specialization_values {
+      group_size,
+      buckets_of<Stage>,
+      companions_of<Stage>,
+      items_of<Stage>,
+      slots_of<Stage>(capabilities(), group_size),
+      spin_limit,
+    };
+
+    const auto found = std::ranges::find_if(
+      kernels_, [ & ](const cached_kernel& cached) -> bool {
+        return cached.fingerprint == fingerprint &&
+               cached.entry == entry &&
+               cached.specialization == specialization_values &&
+               cached.collective == collective &&
+               cached.scan == scan_request &&
+               std::ranges::equal(cached.words, module_words);
+      });
+    if (found != kernels_.end()) { return std::cref(found->pipeline); }
+
+    std::array<specialization_constant, 6UZ> specialization_entries {
       specialization_constant {
         .id    = fiat::group_size_constant_id,
         .value = specialization_values[ fiat::group_size_constant_id ],
@@ -620,6 +713,14 @@ public:
       };
       ++specialization_count;
     }
+    if (resolved_scan == fiat::scan_method::chained_scan)
+    {
+      specialization_entries[ specialization_count ] = {
+        .id    = fiat::spin_limit_constant_id,
+        .value = specialization_values[ fiat::spin_limit_constant_id ],
+      };
+      ++specialization_count;
+    }
     const auto specialization =
       std::span<const specialization_constant> {specialization_entries}.first(
         specialization_count);
@@ -631,7 +732,7 @@ public:
       },
       {
         .words          = module_words,
-        .entry          = cstring_view {entry},
+        .entry          = entry_name,
         .specialization = specialization,
         .stage_flags    = selection.stage_flags,
       },
@@ -642,10 +743,11 @@ public:
           -> std::reference_wrapper<const compute_pipeline> {
           kernels_.push_back({
             .fingerprint    = fingerprint,
-            .entry          = entry,
-            .words          = words,
+            .entry          = entry_name,
+            .words          = module_words,
             .specialization = specialization_values,
             .collective     = collective,
+            .scan           = scan_request,
             .pipeline       = std::move(created),
           });
           return std::cref(kernels_.back().pipeline);
@@ -1609,6 +1711,20 @@ operator |(const array_pipeline<Element, Stage>& current, Path path)
 { return current.source() | (current.stage() | path); }
 
 export
+template<fiat::scalar Element, class Stage, fiat::scan_method Method>
+  requires (
+    Stage::kind == fiat::stage_class::scan &&
+    requires(Stage stage, fiat::forced_scan_method_t<Method> tag) {
+      stage | tag;
+    })
+[[nodiscard]]
+auto
+operator |(
+  const array_pipeline<Element, Stage>& current,
+  fiat::forced_scan_method_t<Method>    method)
+{ return current.source() | (current.stage() | method); }
+
+export
 template<fiat::scalar Element, class Stage>
   requires (fiat::workspace_of<Stage>.region_count() == 0UZ)
 [[nodiscard]]
@@ -1639,17 +1755,41 @@ record(
   device_array<Element>&                output,
   workspace& workspace) -> std::expected<void, error_t>
 {
-  return bind_workspace<Stage>(workspace).and_then(
-    [ & ](
-      const region_addresses<Stage>& regions) -> std::expected<void, error_t> {
-      return record_kernel<Element>(
+  std::optional<fiat::scan_method> effective_scan {};
+  if constexpr (fiat::supports_chained_scan(Stage::skeleton))
+  {
+    const bool in_place =
+      computation.source().buffer().buffer() == output.buffer().buffer();
+    const auto resolved = resolve_scan_selection(
+      context.device().selected_capabilities(),
+      Stage::schedule.scan,
+      in_place,
+      Stage::schedule.items_per_invocation);
+    if (!resolved) { return std::unexpected {resolved.error()}; }
+    effective_scan = *resolved;
+    if (*effective_scan == fiat::scan_method::chained_scan)
+    {
+      clear_chained_workspace<Stage>(
         command_buffer,
-        context,
-        computation.stage(),
-        regions,
-        computation.source(),
-        output);
-    });
+        context.group_size(),
+        workspace,
+        0UZ,
+        computation.source().size());
+    }
+  }
+  return bind_workspace<Stage>(workspace, effective_scan)
+    .and_then(
+      [ & ](const region_addresses<Stage>& regions)
+        -> std::expected<void, error_t> {
+        return record_kernel<Element>(
+          command_buffer,
+          context,
+          computation.stage(),
+          regions,
+          effective_scan,
+          computation.source(),
+          output);
+      });
 }
 
 export

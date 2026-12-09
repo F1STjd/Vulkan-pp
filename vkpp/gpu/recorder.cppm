@@ -64,6 +64,15 @@ inline constexpr vk::MemoryBarrier2 transfer_write_to_compute {
     vk::AccessFlagBits2::eShaderStorageWrite,
 };
 
+inline constexpr vk::MemoryBarrier2 compute_to_transfer_write {
+  .srcStageMask = vk::PipelineStageFlagBits2::eComputeShader,
+  .srcAccessMask =
+    vk::AccessFlagBits2::eShaderStorageRead |
+    vk::AccessFlagBits2::eShaderStorageWrite,
+  .dstStageMask  = vk::PipelineStageFlagBits2::eAllTransfer,
+  .dstAccessMask = vk::AccessFlagBits2::eTransferWrite,
+};
+
 inline constexpr vk::MemoryBarrier2 copy_write_to_host_read {
   .srcStageMask  = vk::PipelineStageFlagBits2::eCopy,
   .srcAccessMask = vk::AccessFlagBits2::eTransferWrite,
@@ -128,6 +137,30 @@ stage_tile_size(std::uint32_t context_group_size) noexcept -> std::uint32_t
 {
   return stage_group_size<Stage>(context_group_size) *
          Stage::schedule.items_per_invocation;
+}
+
+template<class Stage>
+void
+clear_chained_workspace(
+  vk::raii::CommandBuffer& command_buffer,
+  std::uint32_t            context_group_size,
+  const workspace&         workspace,
+  std::size_t              chained_offset,
+  std::uint32_t            count)
+{
+  const std::uint32_t tiles =
+    divide_rounding_up(count, stage_tile_size<Stage>(context_group_size));
+  const vk::DeviceSize bytes {
+    vk::DeviceSize {4U} + vk::DeviceSize {8U} * tiles,
+  };
+  record_barrier(command_buffer, compute_to_transfer_write);
+  command_buffer.fillBuffer(
+    workspace.buffer().buffer(),
+    workspace.offset(workspace_region::chained) +
+      vk::DeviceSize {chained_offset},
+    bytes,
+    0U);
+  record_barrier(command_buffer, transfer_write_to_compute);
 }
 
 template<std::same_as<context> Context, std::invocable<std::uint32_t> MakePush>
@@ -230,7 +263,9 @@ record_kernel(
   Context&                              context,
   const Stage&                          stage,
   const port_addresses<Element, Stage>& addresses,
-  std::uint32_t                         count) -> std::expected<void, error_t>
+  std::uint32_t                         count,
+  std::optional<fiat::scan_method>      effective_scan = std::nullopt)
+  -> std::expected<void, error_t>
 {
   static_assert(
     (Stage::dispatches.size() == 1UZ &&
@@ -247,11 +282,34 @@ record_kernel(
   constexpr auto layout = fiat::skeleton_push_of<Stage, Element>;
   constexpr auto rule   = Stage::dispatches.front();
   auto           words  = fill_dispatch_push<Element>(stage, addresses, count);
+  const std::uint32_t tile_size = stage_tile_size<stage>(context.group_size);
+  if constexpr (fiat::supports_chained_scan(Stage::skeleton))
+  {
+    const fiat::scan_method chosen = effective_scan.value_or(
+      Stage::schedule.scan.value_or(fiat::scan_method::reduce_then_scan));
+    if (chosen == fiat::scan_method::chained_scan)
+    {
+      auto kernel = context.template kernel<Element, Stage, 0UZ>(
+        fiat::scan_method::chained_scan);
+      if (!kernel) { return std::unexpected {kernel.error()}; }
+      const std::uint32_t groups = std::min(
+        divide_rounding_up(count, tile_size),
+        std::min(fiat::detail::chained_group_limit, context.max_group_count()));
+      command_buffer.bindPipeline(
+        vk::PipelineBindPoint::eCompute, *kernel->get().pipeline());
+      push_compute<descriptor_table_backend::classic>(
+        command_buffer, kernel->get(), words);
+      dispatch(command_buffer, groups);
+      return {};
+    }
+  }
   if constexpr (rule.extent == fiat::dispatch_extent::grid_stride)
   {
     const auto kernels =
       [ & ]<std::size_t... Index>(std::index_sequence<Index...>) {
-        return std::array {context.template kernel<Element, Stage, Index>()...};
+        return std::array {
+          context.template kernel<Element, Stage, Index>(effective_scan)...,
+        };
       }(std::make_index_sequence<Stage::dispatches.size()> {});
     if (
       const auto failed = std::ranges::find_if(
@@ -261,7 +319,8 @@ record_kernel(
       return std::unexpected {failed->error()};
     }
     const std::uint32_t groups = std::min(
-      divide_rounding_up(count, context.group_size()), rule.maximum_groups);
+      divide_rounding_up(count, tile_size),
+      std::min(rule.maximum_groups, context.max_group_count()));
     for (const auto index : std::views::indices(kernels.size()))
     {
       if (index != 0UZ) { record_barrier(command_buffer, compute_reuse); }
@@ -282,7 +341,7 @@ record_kernel(
       context,
       kernel->get(),
       count,
-      stage_tile_size<Stage>(context.group_size()),
+      tile_size,
       [ & ](std::uint32_t first) {
         words[ word_at(layout.first_offset()) ] = first;
         return words;
@@ -304,10 +363,11 @@ template<
 [[nodiscard]]
 auto
 record_kernel(
-  vk::raii::CommandBuffer&       command_buffer,
-  Context&                       context,
-  const Stage&                   stage,
-  const region_addresses<Stage>& regions,
+  vk::raii::CommandBuffer&         command_buffer,
+  Context&                         context,
+  const Stage&                     stage,
+  const region_addresses<Stage>&   regions,
+  std::optional<fiat::scan_method> effective_scan,
   const device_array<PortElements>&... ports) -> std::expected<void, error_t>
 {
   static_assert(
@@ -350,7 +410,30 @@ record_kernel(
     regions, std::span {addresses}.last(regions.size()).begin());
 
   return record_kernel<Element>(
-    command_buffer, context, stage, addresses, count);
+    command_buffer, context, stage, addresses, count, effective_scan);
+}
+
+template<
+  fiat::scalar                   Element,
+  fiat::archetype_stage<Element> Stage,
+  std::same_as<context>          Context,
+  fiat::scalar... PortElements
+>
+  requires std::same_as<
+    std::tuple<PortElements...>,
+    typename stage_ports<Element, Stage>::elements
+  >
+[[nodiscard]]
+auto
+record_kernel(
+  vk::raii::CommandBuffer&       command_buffer,
+  Context&                       context,
+  const Stage&                   stage,
+  const region_addresses<Stage>& regions,
+  const device_array<PortElements>&... ports) -> std::expected<void, error_t>
+{
+  return record_kernel<Element>(
+    command_buffer, context, stage, regions, std::nullopt, ports...);
 }
 
 export
@@ -384,6 +467,42 @@ timed(Context& context, Arguments&&... arguments)
       [ & ] -> std::expected<std::chrono::duration<double, std::nano>, error_t> {
         return context.timestamps().read_elapsed();
       });
+}
+
+export constexpr
+auto
+select_scan_method(
+  const selected_device_capabilities& selected,
+  std::uint32_t items = fiat::chained_scan_minimum_items) noexcept
+  -> fiat::scan_method
+{
+  if (items < fiat::chained_scan_minimum_items)
+  {
+    return fiat::scan_method::reduce_then_scan;
+  }
+  return selected.scan_method == scan_method_preference::chained_scan
+           ? fiat::scan_method::chained_scan
+           : fiat::scan_method::reduce_then_scan;
+}
+
+export constexpr
+auto
+resolve_scan_selection(
+  const selected_device_capabilities& selected,
+  std::optional<fiat::scan_method>    requested,
+  bool                                in_place,
+  std::uint32_t items = fiat::chained_scan_minimum_items) noexcept
+  -> std::expected<fiat::scan_method, error_t>
+{
+  if (requested == fiat::scan_method::chained_scan && in_place)
+  {
+    return std::unexpected {
+      make_app_error(app_error_code::unsupported_operation),
+    };
+  }
+  if (requested.has_value()) { return *requested; }
+  if (in_place) { return fiat::scan_method::reduce_then_scan; }
+  return select_scan_method(selected, items);
 }
 
 } // namespace vkpp::gpu
