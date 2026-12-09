@@ -282,7 +282,7 @@ record_kernel(
   constexpr auto layout = fiat::skeleton_push_of<Stage, Element>;
   constexpr auto rule   = Stage::dispatches.front();
   auto           words  = fill_dispatch_push<Element>(stage, addresses, count);
-  const std::uint32_t tile_size = stage_tile_size<stage>(context.group_size);
+  const std::uint32_t tile_size = stage_tile_size<Stage>(context.group_size());
   if constexpr (fiat::supports_chained_scan(Stage::skeleton))
   {
     const fiat::scan_method chosen = effective_scan.value_or(

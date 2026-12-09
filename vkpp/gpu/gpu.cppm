@@ -193,7 +193,7 @@ struct kernel_traits<Element, Stage>
       return std::array<std::uint32_t, 0UZ> {};
     }
   }();
-  static constexpr auto chained_subgoup_words = [] consteval -> auto {
+  static constexpr auto chained_subgroup_words = [] consteval -> auto {
     if constexpr (
       fiat::supports_chained_scan(Stage::skeleton) &&
       !Stage::schedule.scan.has_value() &&
@@ -594,7 +594,7 @@ public:
       return fiat::scan_method::reduce_then_scan;
     }();
     constexpr cstring_view stage_entry {traits::entries[ EntryIndex ]};
-    constexpr cstring_view chained_entry {traits::chained_scan_entry};
+    constexpr cstring_view chained_entry {fiat::chained_scan_entry};
     const cstring_view     entry_name =
       resolved_scan == fiat::scan_method::chained_scan
         ? chained_entry

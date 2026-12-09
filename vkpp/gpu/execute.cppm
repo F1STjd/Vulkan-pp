@@ -546,8 +546,57 @@ record_graph_node(
   using stage_type     = typename graph_node_traits<node_type>::stage_type;
   using element_type   = typename graph_node_traits<node_type>::element_type;
 
+  constexpr auto      first_port = node.bound_ports.front();
+  const std::uint32_t count      = [ & ] -> std::uint32_t {
+    if constexpr (first_port.region == fiat::graph_buffer_region::external)
+    {
+      return external_counts[ external_index_of<GraphSource, NodeIndex, 0UZ>() ];
+    }
+    else
+    {
+      return layout.counts[ FirstPort ];
+    }
+  }();
+
+  std::optional<fiat::scan_method> effective_scan {};
+  if constexpr (fiat::supports_chained_scan(stage_type::skeleton))
+  {
+    constexpr auto input_port  = node.bound_ports[ 0UZ ];
+    constexpr auto output_port = node.bound_ports[ 1UZ ];
+    bool           in_place {false};
+    if constexpr (
+      input_port.region == fiat::graph_buffer_region::external &&
+      output_port.region == fiat::graph_buffer_region::external)
+    {
+      in_place =
+        external_address[ external_index_of<GraphSource, NodeIndex, 0UZ>() ] ==
+        external_address[ external_index_of<GraphSource, NodeIndex, 1UZ>() ];
+    }
+    else if constexpr (input_port.region == output_port.region)
+    {
+      in_place =
+        layout.offsets[ FirstPort ] == layout.offsets[ FirstPort + 1UZ ];
+    }
+    const auto selected = resolve_scan_selection(
+      context.device().selected_capabilities(),
+      stage_type::schedule.scan,
+      in_place,
+      stage_type::schedule.items_per_invocation);
+    if (!selected) { return std::unexpected {selected.error()}; }
+    effective_scan = *selected;
+    if (*effective_scan == fiat::scan_method::chained_scan)
+    {
+      clear_chained_workspace<stage_type>(
+        command_buffer,
+        context.group_size(),
+        workspace,
+        graph.analysis.workspace_offsets[ NodeIndex ].chained,
+        count);
+    }
+  }
+
   const auto resolved = resolve_graph_node_addresses<NodeIndex, FirstPort>(
-    workspace, node, graph.analysis, layout.offsets);
+    workspace, node, graph.analysis, layout.offsets, effective_scan);
   port_addresses<element_type, stage_type> addresses {};
   (
     [ & ] -> void {
@@ -567,19 +616,8 @@ record_graph_node(
     resolved.regions,
     std::span {addresses}.last(resolved.regions.size()).begin());
 
-  constexpr auto      first_port = node.bound_ports.front();
-  const std::uint32_t count      = [ & ] -> std::uint32_t {
-    if constexpr (first_port.region == fiat::graph_buffer_region::external)
-    {
-      return external_counts[ external_index_of<GraphSource, NodeIndex, 0UZ>() ];
-    }
-    else
-    {
-      return layout.counts[ FirstPort ];
-    }
-  }();
   return record_kernel<element_type>(
-    command_buffer, context, node.stage, addresses, count);
+    command_buffer, context, node.stage, addresses, count, effective_scan);
 }
 
 export
