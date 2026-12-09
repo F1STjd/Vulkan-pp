@@ -972,25 +972,27 @@ private:
   };
   static constexpr std::array profiles {
     device_profile {
-      .name     = "vkpp-gpu",
-      .features = {
-        .synchronization2                 = capability_requirement::required,
-        .buffer_device_address            = capability_requirement::required,
-        .maintenance4                     = capability_requirement::required,
-        .maintenance9                     = capability_requirement::preferred,
-        .vulkan_memory_model              = capability_requirement::required,
-        .zero_initialize_workgroup_memory = capability_requirement::required,
-        .subgroup_size_control            = capability_requirement::preferred,
-        .subgroup_extended_types          = capability_requirement::preferred,
-        .subgroup_uniform_control_flow    = capability_requirement::preferred,
-        .maximal_reconvergence            = capability_requirement::preferred,
-        .subgroup_partitioned             = capability_requirement::preferred,
-        .cooperative_matrix               = capability_requirement::preferred,
-        .integer_dot_product              = capability_requirement::preferred,
-        .int64_atomics                    = capability_requirement::preferred,
-        .float_atomics                    = capability_requirement::preferred,
-        .workgroup_memory_explicit_layout = capability_requirement::preferred,
-      },
+      .name = "vkpp-gpu",
+      .features =
+        {
+          .synchronization2                 = capability_requirement::required,
+          .buffer_device_address            = capability_requirement::required,
+          .maintenance4                     = capability_requirement::required,
+          .maintenance9                     = capability_requirement::preferred,
+          .vulkan_memory_model              = capability_requirement::required,
+          .zero_initialize_workgroup_memory = capability_requirement::required,
+          .subgroup_size_control            = capability_requirement::preferred,
+          .subgroup_extended_types          = capability_requirement::preferred,
+          .subgroup_uniform_control_flow    = capability_requirement::preferred,
+          .maximal_reconvergence            = capability_requirement::preferred,
+          .subgroup_partitioned             = capability_requirement::preferred,
+          .cooperative_matrix               = capability_requirement::preferred,
+          .integer_dot_product              = capability_requirement::preferred,
+          .int64_atomics                    = capability_requirement::preferred,
+          .float_atomics                    = capability_requirement::preferred,
+          .workgroup_memory_explicit_layout = capability_requirement::preferred,
+        },
+      .scan_method = scan_method_preference::chained_scan,
     },
   };
 
