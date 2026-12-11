@@ -329,7 +329,8 @@ public:
     -> std::expected<buffer_resource, error_t>
   {
     static_assert(std::is_trivially_copyable_v<T>);
-    return create(allocator, sizeof(T) * count, sharing_families);
+    return create(
+      allocator, vk::DeviceSize {count} * sizeof(T), sharing_families);
   }
 
   template<typename T>
@@ -448,6 +449,10 @@ public:
       return std::unexpected {
         make_app_error(app_error_code::feature_not_enabled),
       };
+    }
+    if (offset > size_ || (size != vk::WholeSize && size > size_ - offset))
+    {
+      return std::unexpected {make_app_error(app_error_code::out_of_range)};
     }
     const auto extent = (size == vk::WholeSize) ? (size_ - offset) : size;
     const auto base   = get_buffer_device_address(device.device(), buffer());
