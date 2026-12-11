@@ -73,6 +73,7 @@ export struct device_feature_requests
   capability_requirement int64_atomics {disabled};
   capability_requirement float_atomics {disabled};
   capability_requirement workgroup_memory_explicit_layout {disabled};
+  capability_requirement float64 {disabled};
 };
 
 export struct device_profile
@@ -130,6 +131,7 @@ export struct enabled_device_features
   bool integer_dot_product {false};
   bool int64_atomics {false};
   bool float_atomics {false};
+  bool float64 {false};
   bool workgroup_memory_explicit_layout {false};
 };
 
@@ -156,6 +158,8 @@ export struct compute_capabilities
   bool                         shared_float32_atomic_add {false};
   bool                         buffer_float32_atomic_minimum_maximum {false};
   bool                         shared_float32_atomic_minimum_maximum {false};
+  bool                         shader_int64 {false};
+  bool                         shader_float64 {false};
   bool                         workgroup_memory_explicit_layout {false};
   std::uint32_t                maximum_shared_memory_size {};
   std::uint32_t                maximum_push_constants_size {};

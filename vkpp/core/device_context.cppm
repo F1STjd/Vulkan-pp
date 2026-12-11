@@ -42,6 +42,7 @@ export struct feature_tag
   struct int64_atomics {};
   struct float_atomics {};
   struct workgroup_memory_explicit_layout {};
+  struct float64 {};
 };
 
 export template<typename Tag>
@@ -235,6 +236,12 @@ struct feature_traits<feature_tag::workgroup_memory_explicit_layout>
   static constexpr std::array extensions {
     vk::KHRWorkgroupMemoryExplicitLayoutExtensionName,
   };
+};
+
+template<>
+struct feature_traits<feature_tag::float64>
+{
+  static constexpr auto member = &device_feature_requests::float64;
 };
 
 export [[nodiscard]]
@@ -650,6 +657,7 @@ private:
     core.samplerAnisotropy = vk::Bool32 {enabled.sampler_anisotropy};
     core.sampleRateShading = vk::Bool32 {enabled.sample_rate_shading};
     core.shaderInt64       = vk::Bool32 {device_address};
+    core.shaderFloat64     = vk::Bool32 {enabled.float64};
 
     auto& v12              = chain.get<vk::PhysicalDeviceVulkan12Features>();
     v12.timelineSemaphore  = vk::Bool32 {enabled.timeline_semaphore};
@@ -871,6 +879,8 @@ private:
       features.get<vk::PhysicalDeviceVulkan12Features>();
     const auto& vulkan13_features =
       features.get<vk::PhysicalDeviceVulkan13Features>();
+    const auto& core_features =
+      features.get<vk::PhysicalDeviceFeatures2>().features;
 
     const auto uniform_control_flow = query_extension_feature<
       vk::PhysicalDeviceShaderSubgroupUniformControlFlowFeaturesKHR
@@ -947,6 +957,8 @@ private:
         float_minimum_maximum.shaderBufferFloat32AtomicMinMax == vk::True,
       .shared_float32_atomic_minimum_maximum =
         float_minimum_maximum.shaderSharedFloat32AtomicMinMax == vk::True,
+      .shader_int64   = core_features.shaderInt64 == vk::True,
+      .shader_float64 = core_features.shaderFloat64 == vk::True,
       .workgroup_memory_explicit_layout =
         explicit_layout.workgroupMemoryExplicitLayout == vk::True,
       .maximum_shared_memory_size  = limits.maxComputeSharedMemorySize,
@@ -1023,6 +1035,10 @@ private:
       support.workgroup_memory_explicit_layout &&
       enabled.workgroup_memory_explicit_layout;
     support.maintenance9 = support.maintenance9 && enabled.maintenance9;
+    support.shader_int64 =
+      support.shader_int64 &&
+      (enabled.buffer_device_address || enabled.descriptor_heap);
+    support.shader_float64 = support.shader_float64 && enabled.float64;
     return support;
   }
 
@@ -1143,6 +1159,7 @@ private:
     };
     if (
       missing(features.subgroup_size_control, compute.subgroup_size_control) ||
+      missing(features.float64, compute.shader_float64) ||
       missing(
         features.subgroup_extended_types, compute.subgroup_extended_types) ||
       missing(
@@ -1536,6 +1553,8 @@ private:
       profile.features.workgroup_memory_explicit_layout,
       compute.workgroup_memory_explicit_layout,
       "workgroup_memory_explicit_layout");
+    enabled.float64 =
+      apply(profile.features.float64, compute.shader_float64, "float64");
 
     enabled.descriptor_heap =
       profile.descriptor == descriptor_binding_request::heap;
