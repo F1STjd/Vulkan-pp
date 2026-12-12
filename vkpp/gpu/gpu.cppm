@@ -178,6 +178,7 @@ struct kernel_traits<Element, Stage>
   }();
   static constexpr auto chained_words = [] consteval -> auto {
     if constexpr (
+      sizeof(Element) == sizeof(std::uint32_t) &&
       fiat::supports_chained_scan(Stage::skeleton) &&
       !Stage::schedule.scan.has_value())
     {
@@ -195,6 +196,7 @@ struct kernel_traits<Element, Stage>
   }();
   static constexpr auto chained_subgroup_words = [] consteval -> auto {
     if constexpr (
+      sizeof(Element) == sizeof(std::uint32_t) &&
       fiat::supports_chained_scan(Stage::skeleton) &&
       !Stage::schedule.scan.has_value() &&
       Stage::schedule.collective != fiat::collective_method::workgroup)
@@ -316,6 +318,92 @@ static_assert(
   "reduce and scan index arithmetic stays below 2^32 for every group size "
   "below 2^21");
 
+template<class Tuple>
+consteval
+auto
+tuple_contains_double() noexcept -> bool
+{
+  return []<class... Types>(std::type_identity<std::tuple<Types...>>) -> bool {
+    return (std::same_as<Types, double> || ...);
+  }(std::type_identity<Tuple> {});
+}
+
+template<class Tuple>
+consteval
+auto
+tuple_contains_int64() noexcept -> bool
+{
+  return []<class... Types>(std::type_identity<std::tuple<Types...>>) -> bool {
+    return (
+      (std::same_as<Types, std::int64_t> ||
+        std::same_as<Types, std::uint64_t>) ||
+      ...);
+  }(std::type_identity<Tuple> {});
+}
+
+template<class Element, class Stage>
+consteval
+auto
+stage_needs_float64() noexcept -> bool
+{
+  using argument_tuple = std::remove_cvref_t<decltype(Stage::arguments)>;
+  bool needed {tuple_contains_double<argument_tuple>()};
+  if constexpr (fiat::scalar<Element>)
+  {
+    return needed || std::same_as<Element, double>;
+  }
+#if defined(__cpp_impl_reflection)
+  else
+  {
+    template for (
+      constexpr auto member : std::define_static_array(
+        std::meta::nonstatic_data_members_of(
+          ^^Element, std::meta::access_context::unchecked())))
+    {
+      using leaf_type = [:std::meta::type_of(member):];
+      needed          = needed || std::same_as<leaf_type, double>;
+    }
+    return needed;
+  }
+#else
+  return needed;
+#endif
+}
+
+template<class Element, class Stage>
+consteval
+auto
+stage_needs_int64() noexcept -> bool
+{
+  using argument_tuple = std::remove_cvref_t<decltype(Stage::arguments)>;
+  bool needed {tuple_contains_int64<argument_tuple>()};
+  if constexpr (fiat::scalar<Element>)
+  {
+    return needed ||
+           std::same_as<Element, std::int64_t> ||
+           std::same_as<Element, std::uint64_t>;
+  }
+#if defined(__cpp_impl_reflection)
+  else
+  {
+    template for (
+      constexpr auto member : std::define_static_array(
+        std::meta::nonstatic_data_members_of(
+          ^^Element, std::meta::access_context::unchecked())))
+    {
+      using leaf_type = [:std::meta::type_of(member):];
+      needed =
+        needed ||
+        std::same_as<leaf_type, std::int64_t> ||
+        std::same_as<leaf_type, std::uint64_t>;
+    }
+    return needed;
+  }
+#else
+  return needed;
+#endif
+}
+
 static_assert(
   covers(
     default_workspace_sizes,
@@ -326,6 +414,16 @@ static_assert(
       fiat::scan_mode::inclusive
     >>),
   "the default workspace covers every scan");
+static_assert(
+  covers(
+    default_workspace_sizes,
+    fiat::workspace_of<fiat::scan_stage<
+      fiat::chain<>,
+      fiat::plus,
+      std::uint64_t,
+      fiat::scan_mode::inclusive
+    >>),
+  "the default workspace covers 64-bit scans");
 
 template<class Stage>
 inline constexpr std::uint32_t buckets_of {};
@@ -373,9 +471,30 @@ can_use_subgroup_collective(
   const compute_capabilities& capabilities,
   std::uint32_t               group_size,
   fiat::skeleton_kind         skeleton,
-  std::uint32_t               buckets = 0U) noexcept -> bool
+  std::uint32_t               buckets = 0U,
+  fiat::scalar_kind element = fiat::scalar_kind::uint32) noexcept -> bool
 {
   if (!fiat::supports_subgroup_collective(skeleton)) { return false; }
+  const auto properties = fiat::properties_of(element);
+  if (properties.bits == 64U)
+  {
+    const bool scalar_supported =
+      properties.floating
+        ? capabilities.shader_float64
+        : capabilities.shader_int64;
+    if (!scalar_supported) { return false; }
+  }
+  const bool uses_element_subgroup_ops =
+    skeleton == fiat::skeleton_kind::reduce ||
+    skeleton == fiat::skeleton_kind::inclusive_scan ||
+    skeleton == fiat::skeleton_kind::exclusive_scan;
+  if (
+    properties.bits == 64U &&
+    uses_element_subgroup_ops &&
+    !capabilities.subgroup_extended_types)
+  {
+    return false;
+  }
   const bool compute_subgroups =
     (capabilities.subgroup_stages & vk::ShaderStageFlagBits::eCompute) ==
     vk::ShaderStageFlagBits::eCompute;
@@ -441,9 +560,12 @@ select_collective_method(
   const compute_capabilities& capabilities,
   std::uint32_t               group_size,
   fiat::skeleton_kind         skeleton,
-  std::uint32_t               buckets = 0U) noexcept -> fiat::collective_method
+  std::uint32_t               buckets = 0U,
+  fiat::scalar_kind           element = fiat::scalar_kind::uint32) noexcept
+  -> fiat::collective_method
 {
-  return can_use_subgroup_collective(capabilities, group_size, skeleton, buckets)
+  return can_use_subgroup_collective(
+           capabilities, group_size, skeleton, buckets, element)
            ? fiat::collective_method::subgroup
            : fiat::collective_method::workgroup;
 }
@@ -455,11 +577,13 @@ resolve_collective_selection(
   std::uint32_t                          group_size,
   fiat::skeleton_kind                    skeleton,
   std::uint32_t                          buckets,
-  std::optional<fiat::collective_method> requested) noexcept
+  std::optional<fiat::collective_method> requested,
+  fiat::scalar_kind element = fiat::scalar_kind::uint32) noexcept
   -> std::expected<collective_selection, error_t>
 {
-  const fiat::collective_method chosen = requested.value_or(
-    select_collective_method(capabilities, group_size, skeleton, buckets));
+  const fiat::collective_method chosen =
+    requested.value_or(select_collective_method(
+      capabilities, group_size, skeleton, buckets, element));
   if (chosen == fiat::collective_method::workgroup)
   {
     return collective_selection {
@@ -467,7 +591,8 @@ resolve_collective_selection(
       .stage_flags {},
     };
   }
-  if (!can_use_subgroup_collective(capabilities, group_size, skeleton, buckets))
+  if (!can_use_subgroup_collective(
+        capabilities, group_size, skeleton, buckets, element))
   {
     return std::unexpected {
       make_app_error(app_error_code::feature_not_supported),
@@ -588,11 +713,23 @@ public:
           return effective_scan.value_or(
             scan_request.value_or(select_scan_method(
               device_.selected_capabilities(),
-              Stage::schedule.items_per_invocation)));
+              Stage::schedule.items_per_invocation,
+              sizeof(Element))));
         }
       }
       return fiat::scan_method::reduce_then_scan;
     }();
+    if constexpr (fiat::scalar<Element>)
+    {
+      if (
+        resolved_scan == fiat::scan_method::chained_scan &&
+        sizeof(Element) != sizeof(std::uint32_t))
+      {
+        return std::unexpected {
+          make_app_error(app_error_code::unsupported_operation),
+        };
+      }
+    }
     constexpr cstring_view stage_entry {traits::entries[ EntryIndex ]};
     constexpr cstring_view chained_entry {fiat::chained_scan_entry};
     const cstring_view     entry_name =
@@ -619,14 +756,17 @@ public:
         group_size,
         Stage::skeleton,
         buckets_of<Stage>,
-        collective);
+        collective,
+        fiat::kind_of<Element>);
       if (!resolved) { return std::unexpected {resolved.error()}; }
       selection = *resolved;
     }
     const auto module_words = [ & ] -> std::span<const std::uint32_t> {
       if constexpr (requires { traits::subgroup_words; })
       {
-        if constexpr (fiat::supports_chained_scan(Stage::skeleton))
+        if constexpr (
+          sizeof(Element) == sizeof(std::uint32_t) &&
+          fiat::supports_chained_scan(Stage::skeleton))
         {
           if (
             resolved_scan == fiat::scan_method::chained_scan &&
@@ -671,6 +811,25 @@ public:
                std::ranges::equal(cached.words, module_words);
       });
     if (found != kernels_.end()) { return std::cref(found->pipeline); }
+
+    if constexpr (stage_needs_float64<Element, Stage>())
+    {
+      if (!capabilities().shader_float64)
+      {
+        return std::unexpected {
+          make_app_error(app_error_code::feature_not_supported),
+        };
+      }
+    }
+    if constexpr (stage_needs_int64<Element, Stage>())
+    {
+      if (!capabilities().shader_int64)
+      {
+        return std::unexpected {
+          make_app_error(app_error_code::feature_not_supported),
+        };
+      }
+    }
 
     std::array<specialization_constant, 6UZ> specialization_entries {
       specialization_constant {
@@ -991,6 +1150,7 @@ private:
           .int64_atomics                    = capability_requirement::preferred,
           .float_atomics                    = capability_requirement::preferred,
           .workgroup_memory_explicit_layout = capability_requirement::preferred,
+          .float64                          = capability_requirement::preferred,
         },
       .scan_method = scan_method_preference::chained_scan,
     },
@@ -1102,7 +1262,7 @@ private:
     }
 
     auto reduce_readback =
-      readback_buffer::create(device->allocator(), sizeof(std::uint32_t));
+      readback_buffer::create(device->allocator(), sizeof(std::uint64_t));
     if (!reduce_readback) { return std::unexpected {reduce_readback.error()}; }
 
     const auto& capabilities = device->selected_capabilities().compute;
@@ -1166,7 +1326,7 @@ inline constexpr std::string_view transform_with_mismatch {
 inline constexpr std::string_view foreach_mismatch {
   "this fiat::for_each cannot run on this soa_array: the callable must take "
   "(traced_struct<Element>&, runtime scalar arguments...) and every runtime "
-  "argument must be float, std::int32_t, or std::uint32_t"
+  "argument must be a supported fiat::scalar"
 };
 
 inline constexpr std::string_view select_mismatch {
@@ -1182,13 +1342,18 @@ auto
 pack_arguments(const std::tuple<Arguments...>& arguments)
   -> std::array<std::uint32_t, fiat::argument_capacity>
 {
+  static_assert(
+    first_slot + fiat::argument_words<std::tuple<Arguments...>> <=
+      fiat::argument_capacity,
+    "runtime arguments exceed the push argument capacity");
   std::array<std::uint32_t, fiat::argument_capacity> words {};
   std::apply(
-    [ & ](const Arguments&... argument) {
-      std::array<std::uint32_t, sizeof...(Arguments)> packed {
-        std::bit_cast<std::uint32_t>(argument)...,
-      };
-      std::ranges::copy(packed, words.begin() + first_slot);
+    [ & ](const Arguments&... argument) -> void {
+      if constexpr (sizeof...(Arguments) != 0UZ)
+      {
+        std::size_t word_offset {first_slot};
+        (write_argument_words(words, word_offset, argument), ...);
+      }
     },
     arguments);
   return words;
@@ -1615,7 +1780,8 @@ run(context& context, const foreach_pipeline<Element, Operation>& computation)
 inline constexpr std::string_view stage_mismatch {
   "this fiat sink or scan stage cannot run on this array: the map, the combine "
   "and every epilogue transform must trace on the array's element type, and "
-  "the identity must have that type; a histogram needs a std::uint32_t array"
+  "the identity must have that type; a histogram needs an unsigned integer "
+  "array"
 };
 
 export template<fiat::scalar Element, fiat::archetype_stage<Element> Stage>
@@ -1766,17 +1932,21 @@ record(
       context.device().selected_capabilities(),
       Stage::schedule.scan,
       in_place,
-      Stage::schedule.items_per_invocation);
+      Stage::schedule.items_per_invocation,
+      sizeof(Element));
     if (!resolved) { return std::unexpected {resolved.error()}; }
     effective_scan = *resolved;
-    if (*effective_scan == fiat::scan_method::chained_scan)
+    if constexpr (sizeof(Element) == sizeof(std::uint32_t))
     {
-      clear_chained_workspace<Stage>(
-        command_buffer,
-        context.group_size(),
-        workspace,
-        0UZ,
-        computation.source().size());
+      if (*effective_scan == fiat::scan_method::chained_scan)
+      {
+        clear_chained_workspace<Stage>(
+          command_buffer,
+          context.group_size(),
+          workspace,
+          0UZ,
+          computation.source().size());
+      }
     }
   }
   return bind_workspace<Stage>(workspace, effective_scan)
@@ -1891,7 +2061,8 @@ record(
   port_addresses<Element, Stage> addresses {};
   addresses[ 0UZ ] = source->device_address();
   addresses[ 1UZ ] =
-    workspace.address(workspace_region::scratch) + fiat::reduce_result_offset;
+    workspace.address(workspace_region::scratch) +
+    fiat::partial_result_offset<Element>;
   std::ranges::copy(
     *regions, std::span {addresses}.last(regions->size()).begin());
 
@@ -1919,7 +2090,8 @@ record_sink_result(
       record_result_copy<Element>(
         command_buffer,
         workspace.buffer().buffer(),
-        workspace.offset(workspace_region::scratch) + fiat::reduce_result_offset,
+        workspace.offset(workspace_region::scratch) +
+          fiat::partial_result_offset<Element>,
         destination,
         after);
     });
@@ -2011,6 +2183,12 @@ inline constexpr std::uint32_t result_port_size {
   stage_ports<Element, Stage>::sizes.back(),
 };
 
+template<fiat::scalar Element, class Stage>
+using result_port_element = std::tuple_element_t<
+  std::tuple_size_v<typename stage_ports<Element, Stage>::elements> - 1UZ,
+  typename stage_ports<Element, Stage>::elements
+>;
+
 export
 template<fiat::scalar Element, class Stage>
   requires (
@@ -2019,10 +2197,11 @@ template<fiat::scalar Element, class Stage>
 [[nodiscard]]
 auto
 record(
-  vk::raii::CommandBuffer&             command_buffer,
-  context&                             context,
-  const sink_pipeline<Element, Stage>& computation,
-  device_array<Element>&               result) -> std::expected<void, error_t>
+  vk::raii::CommandBuffer&                           command_buffer,
+  context&                                           context,
+  const sink_pipeline<Element, Stage>&               computation,
+  device_array<result_port_element<Element, Stage>>& result)
+  -> std::expected<void, error_t>
 {
   command_buffer.fillBuffer(
     result.buffer().buffer(), 0UZ, result.size_bytes(), 0U);
@@ -2044,9 +2223,10 @@ template<fiat::scalar Element, class Stage>
 [[nodiscard]]
 auto
 run(
-  context&                             context,
-  const sink_pipeline<Element, Stage>& computation,
-  device_array<Element>&               result) -> std::expected<void, error_t>
+  context&                                           context,
+  const sink_pipeline<Element, Stage>&               computation,
+  device_array<result_port_element<Element, Stage>>& result)
+  -> std::expected<void, error_t>
 {
   return submit_and_wait(
     context,
@@ -2071,14 +2251,15 @@ template<fiat::scalar Element, class Stage>
 [[nodiscard]]
 auto
 run(context& context, const sink_pipeline<Element, Stage>& computation)
-  -> std::expected<device_array<Element>, error_t>
+  -> std::expected<device_array<result_port_element<Element, Stage>>, error_t>
 {
-  return context.allocate<Element>(result_port_size<Element, Stage>)
+  using result_element = result_port_element<Element, Stage>;
+  return context.allocate<result_element>(result_port_size<Element, Stage>)
     .and_then(
-      [ & ](device_array<Element>&& result)
-        -> std::expected<device_array<Element>, error_t> {
+      [ & ](device_array<result_element>&& result)
+        -> std::expected<device_array<result_element>, error_t> {
         return run(context, computation, result)
-          .transform([ & ] -> device_array<Element> {
+          .transform([ & ] -> device_array<result_element> {
             return std::move(result);
           });
       });
