@@ -581,7 +581,8 @@ record_graph_node(
       context.device().selected_capabilities(),
       stage_type::schedule.scan,
       in_place,
-      stage_type::schedule.items_per_invocation);
+      stage_type::schedule.items_per_invocation,
+      sizeof(element_type));
     if (!selected) { return std::unexpected {selected.error()}; }
     effective_scan = *selected;
     if (*effective_scan == fiat::scan_method::chained_scan)

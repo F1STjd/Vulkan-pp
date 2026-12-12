@@ -33,7 +33,7 @@ inline constexpr std::array workspace_regions {
 inline constexpr vk::DeviceSize region_alignment {16U};
 
 inline constexpr workspace_sizes default_workspace_sizes {
-  .scratch_bytes = fiat::detail::partial_scratch_bytes + sizeof(float),
+  .scratch_bytes = fiat::detail::partial_scratch_bytes_for<std::uint64_t>,
   .chained_bytes =
     fiat::detail::chained_scratch_bytes<fiat::default_items_per_invocation>,
 };
@@ -269,7 +269,7 @@ node_region_addresses(
 }
 
 static_assert(workspace_bytes({.scratch_bytes = 4'104UZ}) == 4'112U);
-static_assert(workspace_bytes(default_workspace_sizes) == 4'198'432U);
+static_assert(workspace_bytes(default_workspace_sizes) == 4'202'528U);
 static_assert(
   region_bounds({.table_bytes = 1UZ, .scratch_bytes = 8UZ}) ==
   std::array<vk::DeviceSize, 5UZ> {0U, 16U, 16U, 32U, 32U});

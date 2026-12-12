@@ -220,6 +220,26 @@ auto
 word_at(std::uint32_t offset) -> std::size_t
 { return offset / fiat::dispatch_push::word_bytes; }
 
+template<fiat::scalar Argument>
+constexpr
+void
+write_argument_words(
+  std::span<std::uint32_t> destination,
+  std::size_t&             word_offset,
+  Argument                 value) noexcept
+{
+  if constexpr (sizeof(Argument) == sizeof(std::uint64_t))
+  {
+    const auto bits              = std::bit_cast<std::uint64_t>(value);
+    destination[ word_offset++ ] = static_cast<std::uint32_t>(bits);
+    destination[ word_offset++ ] = static_cast<std::uint32_t>(bits >> 32U);
+  }
+  else
+  {
+    destination[ word_offset++ ] = std::bit_cast<std::uint32_t>(value);
+  }
+}
+
 template<fiat::scalar Element, fiat::archetype_stage<Element> Stage>
 [[nodiscard]]
 constexpr
@@ -240,12 +260,12 @@ fill_dispatch_push(
   }
   words[ word_at(layout.count_offset()) ] = count;
   std::apply(
-    [ & ]<class... Arguments>(const Arguments&... argument) {
-      const std::array<std::uint32_t, sizeof...(Arguments)> packed {
-        std::bit_cast<std::uint32_t>(argument)...,
-      };
-      std::ranges::copy(
-        packed, words.begin() + word_at(layout.argument_offset()));
+    [ & ]<class... Arguments>(const Arguments&... argument) -> void {
+      if constexpr (sizeof...(Arguments) != 0UZ)
+      {
+        std::size_t word_offset {word_at(layout.argument_offset())};
+        (write_argument_words(words, word_offset, argument), ...);
+      }
     },
     stage.arguments);
   return words;
@@ -283,7 +303,9 @@ record_kernel(
   constexpr auto rule   = Stage::dispatches.front();
   auto           words  = fill_dispatch_push<Element>(stage, addresses, count);
   const std::uint32_t tile_size = stage_tile_size<Stage>(context.group_size());
-  if constexpr (fiat::supports_chained_scan(Stage::skeleton))
+  if constexpr (
+    fiat::supports_chained_scan(Stage::skeleton) &&
+    sizeof(Element) == sizeof(std::uint32_t))
   {
     const fiat::scan_method chosen = effective_scan.value_or(
       Stage::schedule.scan.value_or(fiat::scan_method::reduce_then_scan));
@@ -473,10 +495,13 @@ export constexpr
 auto
 select_scan_method(
   const selected_device_capabilities& selected,
-  std::uint32_t items = fiat::chained_scan_minimum_items) noexcept
+  std::uint32_t                       items = fiat::chained_scan_minimum_items,
+  std::size_t element_bytes                 = sizeof(std::uint32_t)) noexcept
   -> fiat::scan_method
 {
-  if (items < fiat::chained_scan_minimum_items)
+  if (
+    element_bytes != sizeof(std::uint32_t) ||
+    items < fiat::chained_scan_minimum_items)
   {
     return fiat::scan_method::reduce_then_scan;
   }
@@ -491,18 +516,24 @@ resolve_scan_selection(
   const selected_device_capabilities& selected,
   std::optional<fiat::scan_method>    requested,
   bool                                in_place,
-  std::uint32_t items = fiat::chained_scan_minimum_items) noexcept
+  std::uint32_t                       items = fiat::chained_scan_minimum_items,
+  std::size_t element_bytes                 = sizeof(std::uint32_t)) noexcept
   -> std::expected<fiat::scan_method, error_t>
 {
-  if (requested == fiat::scan_method::chained_scan && in_place)
+  if (
+    requested == fiat::scan_method::chained_scan &&
+    (in_place || element_bytes != sizeof(std::uint32_t)))
   {
     return std::unexpected {
       make_app_error(app_error_code::unsupported_operation),
     };
   }
   if (requested.has_value()) { return *requested; }
-  if (in_place) { return fiat::scan_method::reduce_then_scan; }
-  return select_scan_method(selected, items);
+  if (in_place || element_bytes != sizeof(std::uint32_t))
+  {
+    return fiat::scan_method::reduce_then_scan;
+  }
+  return select_scan_method(selected, items, element_bytes);
 }
 
 } // namespace vkpp::gpu
