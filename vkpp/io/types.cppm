@@ -286,9 +286,9 @@ struct material_cpu
     0.0F,
     0.0F,
   };
-  alpha_mode alpha_mode {alpha_mode::opaque};
-  float      alpha_cutoff {0.5F};
-  bool       double_sided {false};
+  vkpp::gltf::alpha_mode alpha_mode {vkpp::gltf::alpha_mode::opaque};
+  float                  alpha_cutoff {0.5F};
+  bool                   double_sided {false};
 };
 
 struct sampler_cpu
