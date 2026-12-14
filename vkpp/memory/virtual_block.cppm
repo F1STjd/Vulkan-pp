@@ -1,6 +1,6 @@
 module;
 
-#include <vma/vk_mem_alloc.h>
+#include <vk_mem_alloc.h>
 
 export module vkpp.memory.virtual_block;
 
