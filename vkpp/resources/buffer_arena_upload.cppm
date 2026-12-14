@@ -31,7 +31,7 @@ export struct arena_upload_create_info
   std::optional<command_pool&>        transfer_pool {};
   vk::Buffer                          arena {};
   std::span<const arena_slice_upload> slices {};
-  std::optional<stage_pool&>          stage_pool {};
+  std::optional<vkpp::stage_pool&>    stage_pool {};
 };
 
 [[nodiscard]]

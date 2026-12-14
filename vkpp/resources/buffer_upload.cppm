@@ -110,23 +110,23 @@ private:
 
 export struct buffer_upload_create_info
 {
-  device_context&              device;
-  command_pool&                pool;
-  std::optional<command_pool&> transfer_pool {};
-  std::span<const std::byte>   bytes {};
-  vk::BufferUsageFlags         gpu_usage {};
-  std::optional<stage_pool&>   stage_pool {};
+  device_context&                  device;
+  command_pool&                    pool;
+  std::optional<command_pool&>     transfer_pool {};
+  std::span<const std::byte>       bytes {};
+  vk::BufferUsageFlags             gpu_usage {};
+  std::optional<vkpp::stage_pool&> stage_pool {};
 };
 
 export template<buffer_kind Kind>
 struct buffer_upload_create_info_for
 {
-  device_context&              device;
-  command_pool&                pool;
-  std::optional<command_pool&> transfer_pool {};
-  std::span<const std::byte>   bytes {};
-  std::optional<stage_pool&>   stage_pool {};
-  resource_create_options      options {};
+  device_context&                  device;
+  command_pool&                    pool;
+  std::optional<command_pool&>     transfer_pool {};
+  std::span<const std::byte>       bytes {};
+  std::optional<vkpp::stage_pool&> stage_pool {};
+  resource_create_options          options {};
 };
 
 [[nodiscard]]

@@ -142,9 +142,9 @@ export struct texture_create_info
   // 3 bytes of padding
   sampler_create_info        sampler {};
   std::optional<vk::Sampler> borrowed_sampler {};
-  std::span<const vk::DeviceSize> level_offsets {};
-  std::optional<stage_pool&>      stage_pool {};
-  std::uint32_t                   array_layers {1U};
+  std::span<const vk::DeviceSize>  level_offsets {};
+  std::optional<vkpp::stage_pool&> stage_pool {};
+  std::uint32_t                    array_layers {1U};
 };
 
 } // namespace vkpp
