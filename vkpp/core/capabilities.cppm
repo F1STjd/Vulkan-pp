@@ -38,6 +38,12 @@ export enum class scan_method_preference : std::uint8_t
   chained_scan,
 };
 
+export enum class compact_method_preference : std::uint8_t
+{
+  fallback_chain,
+  fused_single_pass,
+};
+
 export enum class descriptor_table_backend : std::uint8_t
 {
   classic,
@@ -85,7 +91,10 @@ export struct device_profile
     pipeline_persistence_request::pipeline_cache
   };
   scan_method_preference scan_method {scan_method_preference::reduce_then_scan};
-  std::uint32_t          chained_scan_spin_limit {64U};
+  compact_method_preference compact_method {
+    compact_method_preference::fallback_chain
+  };
+  std::uint32_t chained_scan_spin_limit {64U};
 };
 
 export struct physical_device_rank_policy
@@ -183,7 +192,10 @@ export struct selected_device_capabilities
     pipeline_persistence_mode::pipeline_cache
   };
   scan_method_preference scan_method {scan_method_preference::reduce_then_scan};
-  std::uint32_t          chained_scan_spin_limit {64U};
+  compact_method_preference compact_method {
+    compact_method_preference::fallback_chain
+  };
+  std::uint32_t                                 chained_scan_spin_limit {64U};
   enabled_device_features                       enabled {};
   vk::PhysicalDevicePipelineBinaryPropertiesKHR pipeline_binary_properties {};
   bool                                          descriptor_heap_enabled {false};

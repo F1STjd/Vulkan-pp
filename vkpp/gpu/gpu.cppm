@@ -506,7 +506,7 @@ can_use_subgroup_collective(
   {
     constexpr vk::SubgroupFeatureFlags required {
       vk::SubgroupFeatureFlagBits::eBasic |
-        vk::SubgroupFeatureFlagBits::eShuffle,
+      vk::SubgroupFeatureFlagBits::eShuffle
     };
     return (capabilities.subgroup_operations & required) == required &&
            capabilities.compute_full_subgroups &&
@@ -520,8 +520,22 @@ can_use_subgroup_collective(
   {
     constexpr vk::SubgroupFeatureFlags required {
       vk::SubgroupFeatureFlagBits::eBasic |
-        vk::SubgroupFeatureFlagBits::eShuffle |
-        vk::SubgroupFeatureFlagBits::eShuffleRelative,
+      vk::SubgroupFeatureFlagBits::eShuffle |
+      vk::SubgroupFeatureFlagBits::eShuffleRelative
+    };
+    return (capabilities.subgroup_operations & required) == required &&
+           capabilities.compute_full_subgroups &&
+           capabilities.maximum_subgroup_size != 0U &&
+           group_size != 0U &&
+           (group_size % capabilities.maximum_subgroup_size) == 0U;
+  }
+  if (skeleton == fiat::skeleton_kind::compact)
+  {
+    constexpr vk::SubgroupFeatureFlags required {
+      vk::SubgroupFeatureFlagBits::eBasic |
+      vk::SubgroupFeatureFlagBits::eBallot |
+      vk::SubgroupFeatureFlagBits::eShuffle |
+      vk::SubgroupFeatureFlagBits::eShuffleRelative
     };
     return (capabilities.subgroup_operations & required) == required &&
            capabilities.compute_full_subgroups &&
@@ -602,7 +616,8 @@ resolve_collective_selection(
     skeleton == fiat::skeleton_kind::reduce ||
     skeleton == fiat::skeleton_kind::inclusive_scan ||
     skeleton == fiat::skeleton_kind::exclusive_scan ||
-    skeleton == fiat::skeleton_kind::stable_scatter;
+    skeleton == fiat::skeleton_kind::stable_scatter ||
+    skeleton == fiat::skeleton_kind::compact;
   return collective_selection {
     .method = fiat::collective_method::subgroup,
     .stage_flags =
@@ -787,9 +802,17 @@ public:
       return traits::words;
     }();
 
-    const std::uint64_t fingerprint = fiat::fingerprint(module_words);
+    const std::uint64_t fingerprint   = fiat::fingerprint(module_words);
+    const bool          uses_lookback = [ & ] -> bool {
+      if (resolved_scan == fiat::scan_method::chained_scan) { return true; }
+      if constexpr (requires { Stage::skeleton; })
+      {
+        return Stage::skeleton == fiat::skeleton_kind::compact;
+      }
+      return false;
+    }();
     const std::uint32_t spin_limit =
-      resolved_scan == fiat::scan_method::chained_scan
+      uses_lookback
         ? device_.selected_capabilities().chained_scan_spin_limit
         : 0U;
     const std::array<std::uint32_t, 6UZ> specialization_values {
@@ -872,7 +895,7 @@ public:
       };
       ++specialization_count;
     }
-    if (resolved_scan == fiat::scan_method::chained_scan)
+    if (uses_lookback)
     {
       specialization_entries[ specialization_count ] = {
         .id    = fiat::spin_limit_constant_id,
@@ -2272,26 +2295,57 @@ struct compacted
   device_array<std::uint32_t> count;
 };
 
-export template<class PredicateStage>
+export template<class CompactStage>
 struct select_stage
 {
-  PredicateStage predicate;
+  CompactStage stage;
 };
 
 export
-template<class Predicate, class... Arguments>
+template<
+  std::uint32_t Items = fiat::default_items_per_invocation,
+  class Predicate,
+  class... Arguments
+>
 [[nodiscard]]
 constexpr auto
 select(Predicate predicate, Arguments... arguments)
-  -> select_stage<decltype(fiat::predicate(predicate, arguments...))>
-{ return {fiat::predicate(predicate, arguments...)}; }
+  -> select_stage<decltype(fiat::compact<Items>(predicate, arguments...))>
+{ return {fiat::compact<Items>(predicate, arguments...)}; }
 
-export template<fiat::scalar Element, class PredicateStage>
+export
+template<class CompactStage, fiat::collective_path Path>
+  requires requires(CompactStage stage, Path path) { stage | path; }
+[[nodiscard]]
+constexpr auto
+operator |(select_stage<CompactStage> selected, Path path)
+{
+  return select_stage<decltype(selected.stage | path)> {selected.stage | path};
+}
+
+export
+template<class CompactStage, fiat::compact_method Method>
+  requires requires(
+    CompactStage stage, fiat::forced_compact_method_t<Method> tag) {
+    stage | tag;
+  }
+[[nodiscard]]
+constexpr auto
+operator |(
+  select_stage<CompactStage>            selected,
+  fiat::forced_compact_method_t<Method> method)
+{
+  return select_stage<decltype(selected.stage | method)> {
+    selected.stage | method
+  };
+}
+
+export template<fiat::scalar Element, class CompactStage>
 class select_pipeline
 {
 public:
   explicit select_pipeline(
-    const device_array<Element>& source, PredicateStage stage)
+    const device_array<Element>& source, CompactStage stage)
   : source_ {source}, stage_ {std::move(stage)}
   {}
 
@@ -2302,70 +2356,143 @@ public:
 
   [[nodiscard]]
   auto
-  stage() const noexcept -> const PredicateStage&
+  stage() const noexcept -> const CompactStage&
   { return stage_; }
 
 private:
   const device_array<Element>& source_;
-  PredicateStage               stage_;
+  CompactStage                 stage_;
 };
 
 export
-template<fiat::scalar Element, class PredicateStage>
+template<fiat::scalar Element, class CompactStage>
 [[nodiscard]]
 auto
 operator |(
-  const device_array<Element>& source, select_stage<PredicateStage> stage)
+  const device_array<Element>& source, select_stage<CompactStage> selected)
 {
-  if constexpr (!fiat::archetype_stage<PredicateStage, Element>)
+  if constexpr (!fiat::archetype_stage<CompactStage, Element>)
   {
     static_assert(false, select_mismatch);
   }
   else
   {
-    return select_pipeline<Element, PredicateStage> {
-      source, std::move(stage.predicate)
+    return select_pipeline<Element, CompactStage> {
+      source, std::move(selected.stage)
     };
   }
 }
 
 export
-template<fiat::scalar Element, class PredicateStage>
+template<fiat::scalar Element, class CompactStage, fiat::collective_path Path>
+  requires requires(CompactStage stage, Path path) { stage | path; }
 [[nodiscard]]
 auto
-record(
-  vk::raii::CommandBuffer&                        command_buffer,
-  context&                                        context,
-  const select_pipeline<Element, PredicateStage>& computation,
-  device_array<std::uint32_t>&                    flags,
-  device_array<std::uint32_t>&                    indices,
-  compacted<Element>&                             result,
+operator |(const select_pipeline<Element, CompactStage>& current, Path path)
+{
+  return current.source() |
+         (select_stage<CompactStage> {current.stage()} | path);
+}
+
+export
+template<fiat::scalar Element, class CompactStage, fiat::compact_method Method>
+  requires requires(
+    CompactStage stage, fiat::forced_compact_method_t<Method> tag) {
+    stage | tag;
+  }
+[[nodiscard]]
+auto
+operator |(
+  const select_pipeline<Element, CompactStage>& current,
+  fiat::forced_compact_method_t<Method>         method)
+{
+  return current.source() |
+         (select_stage<CompactStage> {current.stage()} | method);
+}
+
+export
+template<fiat::scalar Element, class CompactStage>
+[[nodiscard]]
+auto
+record_select_fused(
+  vk::raii::CommandBuffer&                      command_buffer,
+  context&                                      context,
+  const select_pipeline<Element, CompactStage>& computation,
+  compacted<Element>&                           result,
   workspace& workspace) -> std::expected<void, error_t>
 {
+  const auto regions = bind_workspace<CompactStage>(workspace);
+  if (!regions) { return std::unexpected {regions.error()}; }
+  record_barrier(command_buffer, compute_reuse);
+  clear_chained_workspace<CompactStage>(
+    command_buffer,
+    context.group_size(),
+    workspace,
+    0UZ,
+    computation.source().size());
+  return record_kernel<Element>(
+    command_buffer,
+    context,
+    computation.stage(),
+    *regions,
+    computation.source(),
+    result.values,
+    result.count);
+}
+
+export
+template<fiat::scalar Element, class CompactStage>
+[[nodiscard]]
+auto
+record_select_fallback(
+  vk::raii::CommandBuffer&                      command_buffer,
+  context&                                      context,
+  const select_pipeline<Element, CompactStage>& computation,
+  device_array<std::uint32_t>&                  flags,
+  device_array<std::uint32_t>&                  indices,
+  compacted<Element>&                           result,
+  workspace& workspace) -> std::expected<void, error_t>
+{
+  const fiat::predicate_stage<typename CompactStage::predicate_type>
+    predicate_stage {.arguments = computation.stage().arguments};
   record_barrier(command_buffer, compute_reuse);
   if (
     auto error = record_kernel<Element>(
-      command_buffer,
-      context,
-      computation.stage(),
-      {},
-      computation.source(),
-      flags);
+      command_buffer, context, predicate_stage, {}, computation.source(), flags);
     !error)
   {
     return error;
   }
   record_barrier(command_buffer, compute_reuse);
-  if (
-    auto error = record(
-      command_buffer,
-      context,
-      flags | fiat::exclusive_scan(fiat::plus {}, 0U),
-      indices,
-      workspace);
-    !error)
+  if constexpr (CompactStage::schedule.collective.has_value())
   {
-    return std::unexpected {error.error()};
+    if (
+      auto error = record(
+        command_buffer,
+        context,
+        flags |
+          fiat::exclusive_scan(fiat::plus {}, 0U) |
+          fiat::forced_path<*CompactStage::schedule.collective>,
+        indices,
+        workspace);
+      !error)
+    {
+      return std::unexpected {error.error()};
+    }
+  }
+  else
+  {
+    if (
+      auto error = record(
+        command_buffer,
+        context,
+        flags | fiat::exclusive_scan(fiat::plus {}, 0U),
+        indices,
+        workspace);
+      !error)
+    {
+      return std::unexpected {error.error()};
+    }
   }
   record_barrier(command_buffer, compute_write_to_any_read);
   return record_kernel<Element>(
@@ -2381,19 +2508,63 @@ record(
 }
 
 export
-template<fiat::scalar Element, class PredicateStage>
+template<fiat::scalar Element, class CompactStage>
 [[nodiscard]]
 auto
-run(
-  context& context, const select_pipeline<Element, PredicateStage>& computation)
+record(
+  vk::raii::CommandBuffer&                      command_buffer,
+  context&                                      context,
+  const select_pipeline<Element, CompactStage>& computation,
+  device_array<std::uint32_t>&                  flags,
+  device_array<std::uint32_t>&                  indices,
+  compacted<Element>&                           result,
+  workspace& workspace) -> std::expected<void, error_t>
+{
+  const bool in_place =
+    computation.source().buffer().buffer() == result.values.buffer().buffer();
+  const auto resolved = resolve_compact_selection(
+    context.device().selected_capabilities(),
+    CompactStage::schedule.compact,
+    in_place,
+    CompactStage::schedule.items_per_invocation);
+  if (!resolved) { return std::unexpected {resolved.error()}; }
+
+  if constexpr (
+    CompactStage::schedule.compact != fiat::compact_method::fallback_chain)
+  {
+    if (*resolved == fiat::compact_method::fused_single_pass)
+    {
+      return record_select_fused(
+        command_buffer, context, computation, result, workspace);
+    }
+  }
+
+  if constexpr (
+    CompactStage::schedule.compact != fiat::compact_method::fused_single_pass)
+  {
+    return record_select_fallback(
+      command_buffer, context, computation, flags, indices, result, workspace);
+  }
+
+  return std::unexpected {
+    make_app_error(app_error_code::unsupported_operation),
+  };
+}
+
+export
+template<fiat::scalar Element, class CompactStage>
+[[nodiscard]]
+auto
+run(context& context, const select_pipeline<Element, CompactStage>& computation)
   -> std::expected<compacted<Element>, error_t>
 {
-  const auto count = computation.source().size();
+  const auto count    = computation.source().size();
+  const auto resolved = resolve_compact_selection(
+    context.device().selected_capabilities(),
+    CompactStage::schedule.compact,
+    false,
+    CompactStage::schedule.items_per_invocation);
 
-  auto flags = context.allocate<std::uint32_t>(count);
-  if (!flags) { return std::unexpected {flags.error()}; }
-  auto indices = context.allocate<std::uint32_t>(count);
-  if (!indices) { return std::unexpected {indices.error()}; }
   auto values = context.allocate<Element>(count);
   if (!values) { return std::unexpected {values.error()}; }
   auto kept_count = context.allocate<std::uint32_t>(1U);
@@ -2403,27 +2574,68 @@ run(
     .values = std::move(*values),
     .count  = std::move(*kept_count),
   };
-  return submit_and_wait(
-    context,
-    [ & ](
-      vk::raii::CommandBuffer& command_buffer) -> std::expected<void, error_t> {
-      if (
-        auto error = record(
-          command_buffer,
-          context,
-          computation,
-          *flags,
-          *indices,
-          result,
-          context.default_workspace());
-        !error)
-      {
-        return error;
-      }
-      record_barrier(command_buffer, compute_write_to_any_read);
-      return {};
-    })
-    .transform([ & ] -> compacted<Element> { return std::move(result); });
+
+  if constexpr (
+    CompactStage::schedule.compact != fiat::compact_method::fallback_chain)
+  {
+    if (*resolved == fiat::compact_method::fused_single_pass)
+    {
+      return submit_and_wait(
+        context,
+        [ & ](vk::raii::CommandBuffer& command_buffer)
+          -> std::expected<void, error_t> {
+          if (
+            auto error = record_select_fused(
+              command_buffer,
+              context,
+              computation,
+              result,
+              context.default_workspace());
+            !error)
+          {
+            return error;
+          }
+          record_barrier(command_buffer, compute_write_to_any_read);
+          return {};
+        })
+        .transform([ & ] -> compacted<Element> { return std::move(result); });
+    }
+  }
+
+  if constexpr (
+    CompactStage::schedule.compact != fiat::compact_method::fused_single_pass)
+  {
+    auto flags = context.allocate<std::uint32_t>(count);
+    if (!flags) { return std::unexpected {flags.error()}; }
+    auto indices = context.allocate<std::uint32_t>(count);
+    if (!indices) { return std::unexpected {indices.error()}; }
+
+    return submit_and_wait(
+      context,
+      [ & ](vk::raii::CommandBuffer& command_buffer)
+        -> std::expected<void, error_t> {
+        if (
+          auto error = record_select_fallback(
+            command_buffer,
+            context,
+            computation,
+            *flags,
+            *indices,
+            result,
+            context.default_workspace());
+          !error)
+        {
+          return error;
+        }
+        record_barrier(command_buffer, compute_write_to_any_read);
+        return {};
+      })
+      .transform([ & ] -> compacted<Element> { return std::move(result); });
+  }
+
+  return std::unexpected {
+    make_app_error(app_error_code::unsupported_operation),
+  };
 }
 
 template<class Computation>

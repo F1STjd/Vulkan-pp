@@ -520,6 +520,171 @@ validate_node_sizes(
     });
 }
 
+template<graph_source GraphSource, std::size_t NodeIndex>
+[[nodiscard]]
+auto
+compact_temporary_offset(
+  const auto& selected,
+  const graph_port_layout<flattened_ports(GraphSource {}().nodes).size()>&
+    layout) -> vk::DeviceSize
+{
+  constexpr auto graph       = GraphSource {}();
+  constexpr auto first_ports = std::apply(
+    [ & ](const auto&... node)->std::array<std::size_t, sizeof...(node)> {
+      return node_first_ports<std::remove_cvref_t<decltype(node)>...>();
+    },
+    graph.nodes);
+  vk::DeviceSize offset {
+    (vk::DeviceSize {graph.analysis.requirements.scratch_bytes} + 15UZ) /
+    16UZ *
+    16UZ
+  };
+
+  [ & ]<std::size_t... Index>(std::index_sequence<Index...>) -> void {
+    (
+      [ & ] -> void {
+        if constexpr (Index < NodeIndex)
+        {
+          using earlier_node =
+            std::tuple_element_t<Index, decltype(graph.nodes)>;
+          using earlier_stage =
+            typename graph_node_traits<earlier_node>::stage_type;
+          if constexpr (earlier_stage::skeleton == fiat::skeleton_kind::compact)
+          {
+            const bool may_fall_back =
+              earlier_stage::schedule.comapct !=
+                fiat::compact_method::fused_single_pass &&
+              (earlier_stage::schedule.compact.has_value() ||
+                select_compact_method(
+                  selected, earlier_stage::schedule.items_per_invocation) ==
+                  fiat::compact_method::fallback_chain);
+            if (may_fall_back)
+            {
+              const vk::DeviceSize bytes {
+                vk::DeviceSize {layout.counts[ first_ports[ Index ] ]} *
+                  sizeof(std::uint32_t),
+              };
+              offset = (offset + bytes * 2UZ + 15UZ) / 16UZ * 16UZ;
+            }
+          }
+        }
+      }(),
+      ...);
+  }(std::make_index_sequence<NodeIndex> {});
+
+  return offset;
+}
+
+template<graph_source GraphSource, std::size_t NodeIndex, class Context>
+[[nodiscard]]
+auto
+record_graph_compact_fallback(
+  vk::raii::CommandBuffer& command_buffer,
+  Context&                 context,
+  workspace&               workspace,
+  vk::DeviceAddress        input,
+  vk::DeviceAddress        output,
+  vk::DeviceAddress        kept_count,
+  vk::DeviceSize           temporary_offset,
+  std::uint32_t            count) -> std::expected<void, error_t>
+{
+  constexpr auto graph = GraphSource {}();
+  constexpr auto node  = std::get<NodeIndex>(graph.nodes);
+  using stage_type     = typename graph_node_traits<
+    std::tuple_element_t<NodeIndex, decltype(graph.nodes)>
+  >::stage_type;
+  using element_type = typename graph_node_traits<
+    std::tuple_element_t<NodeIndex, decltype(graph.nodes)>
+  >::element_type;
+  const vk::DeviceAddress flags =
+    workspace.address(workspace_region::scratch) + temporary_offset;
+  const vk::DeviceAddress indices =
+    flags + vk::DeviceAddress {count} * sizeof(std::uint32_t);
+
+  const fiat::predicate_stage<typename stage_type::predicate_type>
+    predicate_stage {.arguments = node.stage.arguments};
+
+  record_barrier(command_buffer, compute_reuse);
+  if (
+    auto error = record_kernel<element_type>(
+      command_buffer,
+      context,
+      predicate_stage,
+      port_addresses<element_type, decltype(predicate_stage)> {input, flags},
+      count);
+    !error)
+  {
+    return error;
+  }
+  record_barrier(command_buffer, compute_reuse);
+
+  const auto record_scan =
+    [ & ](const auto& scan_stage) -> std::expected<void, error_t> {
+    using scan_type = std::remove_cvref_t<decltype(scan_stage)>;
+    const auto scan = resolve_scan_selection(
+      context.device.selected_capabilities(),
+      scan_type::schedule.scan,
+      false,
+      scan_type::schedule.items_per_invocation,
+      sizeof(std::uint32_t));
+    if (!scan) { return std::unexpected {scan.error()}; }
+    if (*scan == fiat::scan_method::chained_scan)
+    {
+      clear_chained_workspace<scan_type>(
+        command_buffer,
+        context.group_size(),
+        workspace,
+        graph.analysis.workspace_offset[ NodeIndex ].chained,
+        count);
+    }
+    const auto regions = node_region_addresses<scan_type>(
+      workspace, graph.analysis.workspace_offsets[ NodeIndex ], *scan);
+    return record_kernel<std::uint32_t>(
+      command_buffer,
+      context,
+      scan_stage,
+      port_addresses<std::uint32_t, scan_type> {
+        flags,
+        indices,
+        regions.front(),
+      },
+      count,
+      *scan);
+  };
+  if constexpr (stage_type::schedule.collective.has_value())
+  {
+    if (
+      auto error = record_scan(
+        fiat::exclusive_scan(fiat::plus {}, 0U) |
+        fiat::forced_path<*stage_type::schedule.colelctive>);
+      !error)
+    {
+      return error;
+    }
+  }
+  else
+  {
+    if (
+      auto error = record_scan(fiat::exclusive_scan(fiat::plus {}, 0U)); !error)
+    {
+      return error;
+    }
+  }
+  record_barrier(command_buffer, compute_write_to_any_read);
+  return record_kernel<element_type>(
+    command_buffer,
+    context,
+    fiat::scatter(),
+    port_addresses<element_type, fiat::scatter_stage> {
+      input,
+      output,
+      flags,
+      indices,
+      kept_count,
+    },
+    count);
+}
+
 template<
   graph_source          GraphSource,
   std::size_t           NodeIndex,
@@ -595,6 +760,67 @@ record_graph_node(
         count);
     }
   }
+  else if constexpr (stage_type::skeleton == fiat::skeleton_kind::compact)
+  {
+    constexpr auto input_port  = node.bound_ports[ 0UZ ];
+    constexpr auto output_port = node.bound_ports[ 1UZ ];
+    bool           in_place {false};
+    if constexpr (
+      input_port.region == fiat::graph_buffer_region::external &&
+      output_port.region == fiat::graph_buffer_region::external)
+    {
+      in_place =
+        external_address[ external_index_of<GraphSource, NodeIndex, 0UZ>() ] ==
+        external_address[ external_index_of<GraphSource, NodeIndex, 1UZ>() ];
+    }
+    else if constexpr (input_port.region == output_port.region)
+    {
+      in_place =
+        layout.offsets[ FirstPort ] == layout.offsets[ FirstPort + 1UZ ];
+    }
+    const auto selected = resolve_compact_selection(
+      context.device().selected_capabilities(),
+      stage_type::schedule.compact,
+      in_place,
+      stage_type::schedule.items_per_invocation);
+    if (!selected) { return std::unexpected {selected.error()}; }
+    if (*selected == fiat::compact_method::fallback_chain)
+    {
+      const auto resolved = resolve_graph_node_addresses<NodeIndex, FirstPort>(
+        workspace, node, graph.analysis, layout.offsets, std::nullopt);
+      port_addresses<element_type, stage_type> addresses {};
+      (
+        [ & ] -> void {
+          constexpr auto port = node.bound_ports[ PortIndices ];
+          if constexpr (port.region == fiat::graph_buffer_region::external)
+          {
+            addresses[ PortIndices ] = external_address
+              [ external_index_of<GraphSource, NodeIndex, PortIndices>() ];
+          }
+          else
+          {
+            addresses[ PortIndices ] = resolved.ports[ PortIndices ];
+          }
+        }(),
+        ...);
+      return record_graph_compact_fallback<GraphSource, NodeIndex>(
+        command_buffer,
+        context,
+        workspace,
+        addresses[ 0 ],
+        addresses[ 1 ],
+        addresses[ 2 ],
+        compact_temporary_offset<GraphSource, NodeIndex>(
+          context.device().selected_capabilities(), layout),
+        count);
+    }
+    clear_chained_workspace<stage_type>(
+      command_buffer,
+      context.group_size(),
+      workspace,
+      graph.analysis.workspace_offsets[ NodeIndex ].chained,
+      count);
+  }
 
   const auto resolved = resolve_graph_node_addresses<NodeIndex, FirstPort>(
     workspace, node, graph.analysis, layout.offsets, effective_scan);
@@ -621,6 +847,19 @@ record_graph_node(
     command_buffer, context, node.stage, addresses, count, effective_scan);
 }
 
+template<graph_source GraphSource, std::size_t PortCount>
+void
+add_compact_fallback_bytes(
+  const auto& selected, graph_port_layout<PortCount>& layout)
+{
+  const vk::DeviceSize end = compact_temporary_offset<
+    GraphSource,
+    std::tuple_size_v<decltype(GraphSource {}().nodes)>
+  >(selected, layout);
+  layout.requirements.scratch_bytes =
+    std::max(layout.requirements.scratch_bytes, static_cast<std::size_t>(end));
+}
+
 export
 template<
   std::same_as<context> Context,
@@ -630,7 +869,7 @@ template<
 [[nodiscard]]
 auto
 workspace_requirements(
-  const Context&, GraphSource, const device_array<Elements>&... arrays)
+  const Context& context, GraphSource, const device_array<Elements>&... arrays)
   -> workspace_sizes
 {
   constexpr auto graph = GraphSource {}();
@@ -642,8 +881,11 @@ workspace_requirements(
   const std::array<std::uint32_t, sizeof...(Elements)> external_counts {
     arrays.size()...,
   };
-  return graph_port_layout_of<GraphSource, ports.size()>(external_counts)
-    .requirements;
+  auto layout =
+    graph_port_layout_of<GraphSource, ports.size()>(external_counts);
+  add_compact_fallback_bytes<GraphSource>(
+    context.device().selected_capabilities(), layout);
+  return layout.requirements;
 }
 
 export
@@ -687,8 +929,10 @@ record(
   const std::array<vk::DeviceSize, sizeof...(Elements)> external_bytes {
     arrays.size_bytes()...,
   };
-  const auto layout =
+  auto layout =
     graph_port_layout_of<GraphSource, ports.size()>(external_counts);
+  add_compact_fallback_bytes<GraphSource>(
+    context.device().selected_capabilities(), layout);
   if (!covers(workspace.sizes(), layout.requirements))
   {
     return std::unexpected {make_app_error(app_error_code::invalid_data_size)};

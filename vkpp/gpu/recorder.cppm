@@ -536,4 +536,40 @@ resolve_scan_selection(
   return select_scan_method(selected, items, element_bytes);
 }
 
+export constexpr
+auto
+select_compact_method(
+  const selected_device_capabilities& selected,
+  std::uint32_t items = fiat::chained_scan_minimum_items) noexcept
+  -> fiat::compact_method
+{
+  if (items < fiat::chained_scan_minimum_items)
+  {
+    return fiat::compact_method::fallback_chain;
+  }
+  return selected.compact_method == compact_method_preference::fused_single_pass
+           ? fiat::compact_method::fused_single_pass
+           : fiat::compact_method::fallback_chain;
+}
+
+export constexpr
+auto
+resolve_compact_selection(
+  const selected_device_capabilities& selected,
+  std::optional<fiat::compact_method> requested,
+  bool                                in_place,
+  std::uint32_t items = fiat::chained_scan_minimum_items) noexcept
+  -> std::expected<fiat::compact_method, error_t>
+{
+  if (requested == fiat::compact_method::fused_single_pass && in_place)
+  {
+    return std::unexpected {
+      make_app_error(app_error_code::unsupported_operation),
+    };
+  }
+  if (requested.has_value()) { return *requested; }
+  if (in_place) { return fiat::compact_method::fallback_chain; }
+  return select_compact_method(selected, items);
+}
+
 } // namespace vkpp::gpu

@@ -130,6 +130,18 @@ bind_workspace(
   -> std::expected<region_addresses<Stage>, error_t>
 {
   constexpr auto required = fiat::workspace_of<Stage>;
+  if constexpr (Stage::skeleton == fiat::skeleton_kind::compact)
+  {
+    if (available.sizes().chained_bytes < required.chained_bytes)
+    {
+      return std::unexpected {
+        make_app_error(app_error_code::invalid_data_size),
+      };
+    }
+    return region_addresses<Stage> {
+      available.address(workspace_region::chained),
+    };
+  }
   if constexpr (fiat::supports_chained_scan(Stage::skeleton))
   {
     const fiat::scan_method method =
@@ -241,6 +253,14 @@ node_region_addresses(
     offsets.scratch,
     offsets.chained,
   };
+  if constexpr (Stage::skeleton == fiat::skeleton_kind::compact)
+  {
+    const auto index = std::to_underlying(workspace_region::chained);
+    return {
+      available.address(workspace_region::chained) +
+        vk::DeviceSize {region_offsets[ index ]},
+    };
+  }
   if constexpr (fiat::supports_chained_scan(Stage::skeleton))
   {
     const fiat::scan_method method =

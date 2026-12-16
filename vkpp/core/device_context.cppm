@@ -537,11 +537,12 @@ public:
               })
               .transform([ & ] -> device_context {
                 output.selected_ = selected_device_capabilities {
-                  .profile_name  = std::string {profile.name},
-                  .profile_index = static_cast<std::uint32_t>(profile_index),
-                  .descriptor    = backend,
-                  .pipeline      = mode,
-                  .scan_method   = profile.scan_method,
+                  .profile_name   = std::string {profile.name},
+                  .profile_index  = static_cast<std::uint32_t>(profile_index),
+                  .descriptor     = backend,
+                  .pipeline       = mode,
+                  .scan_method    = profile.scan_method,
+                  .compact_method = profile.compact_method,
                   .chained_scan_spin_limit    = profile.chained_scan_spin_limit,
                   .enabled                    = enabled,
                   .pipeline_binary_properties = binary_props,
