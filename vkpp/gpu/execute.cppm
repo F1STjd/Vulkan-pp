@@ -552,7 +552,7 @@ compact_temporary_offset(
           if constexpr (earlier_stage::skeleton == fiat::skeleton_kind::compact)
           {
             const bool may_fall_back =
-              earlier_stage::schedule.comapct !=
+              earlier_stage::schedule.compact !=
                 fiat::compact_method::fused_single_pass &&
               (earlier_stage::schedule.compact.has_value() ||
                 select_compact_method(
@@ -634,7 +634,7 @@ record_graph_compact_fallback(
         command_buffer,
         context.group_size(),
         workspace,
-        graph.analysis.workspace_offset[ NodeIndex ].chained,
+        graph.analysis.workspace_offsets[ NodeIndex ].chained,
         count);
     }
     const auto regions = node_region_addresses<scan_type>(
@@ -656,7 +656,7 @@ record_graph_compact_fallback(
     if (
       auto error = record_scan(
         fiat::exclusive_scan(fiat::plus {}, 0U) |
-        fiat::forced_path<*stage_type::schedule.colelctive>);
+        fiat::forced_path<*stage_type::schedule.collective>);
       !error)
     {
       return error;
