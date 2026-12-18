@@ -344,6 +344,138 @@ fixed_port_layout(
   return layout;
 }
 
+template<class Node>
+consteval
+auto
+is_bucket_counted_node(const Node& node) -> bool
+{
+  using stage_type = typename Node::stage_type;
+  if constexpr (requires { stage_type::buckets; })
+  {
+    return std::ranges::any_of(
+      node.bound_ports, [](const fiat::graph_port& port) -> bool {
+        return port.counted_by_buckets;
+      });
+  }
+  else
+  {
+    return false;
+  }
+}
+
+template<graph_source GraphSource>
+[[nodiscard]]
+consteval
+auto
+bucket_counted_node() -> std::optional<std::size_t>
+{
+  constexpr auto graph = GraphSource {}();
+  constexpr auto count = std::tuple_size_v<decltype(graph.nodes)>;
+  return
+    [ & ]<std::size_t... Index>(
+      std::index_sequence<Index...>) -> std::optional<std::size_t> {
+      std::optional<std::size_t> found {};
+      (
+        [ & ] -> void {
+          if (found.has_value()) { return; }
+          if (is_bucket_counted_node(std::get<Index>(graph.nodes)))
+          {
+            found = Index;
+          }
+        }(),
+        ...);
+      return found;
+    }(std::make_index_sequence<count> {});
+}
+
+template<
+  graph_source GraphSource,
+  std::size_t  PortCount,
+  std::size_t  ExternalCount
+>
+void
+size_bucket_tables(
+  graph_port_layout<PortCount>&                   layout,
+  const std::array<std::uint32_t, ExternalCount>& external_counts,
+  std::uint32_t                                   context_group_size)
+{
+  constexpr auto graph        = GraphSource {}();
+  constexpr auto ports        = flattened_ports(graph.nodes);
+  constexpr auto counted_node = bucket_counted_node<GraphSource>();
+  if constexpr (counted_node.has_value())
+  {
+    constexpr auto node_count = std::tuple_size_v<decltype(graph.nodes)>;
+    using node_type =
+      std::tuple_element_t<*counted_node, decltype(graph.nodes)>;
+    using stage_type           = typename node_type::stage_type;
+    constexpr auto first_ports = std::apply(
+      [](const auto&... node) -> std::array<std::size_t, node_count> {
+        return node_first_ports<std::remove_cvref_t<decltype(node)>...>();
+      },
+      graph.nodes);
+    constexpr std::size_t key_port {first_ports[ *counted_node ]};
+    constexpr auto        key       = ports[ key_port ];
+    const std::uint32_t   key_count = [ & ] -> std::uint32_t {
+      if constexpr (key.region == fiat::graph_buffer_region::external)
+      {
+        constexpr auto external = external_indices<ExternalCount>(ports);
+        return external_counts[ external[ key_port ] ];
+      }
+      else
+      {
+        return layout.counts[ key_port ];
+      }
+    }();
+    const std::uint32_t tile = stage_tile_size<stage_type>(context_group_size);
+    const std::size_t   table_words = std::saturating_mul(
+      std::size_t {stage_type::buckets},
+      std::size_t {divide_rounding_up(key_count, tile)});
+    const std::uint32_t table_count = narrow<std::uint32_t>(table_words);
+    const std::size_t   allocation_bytes =
+      std::saturating_mul(table_words, sizeof(std::uint32_t));
+
+    struct counted_allocation
+    {
+      std::size_t    identity {};
+      vk::DeviceSize offset {};
+    };
+
+    std::array<counted_allocation, PortCount> placed {};
+    std::size_t                               placed_count {};
+    std::size_t table_end {layout.requirements.table_bytes};
+    for (const auto port_index : std::views::indices(PortCount))
+    {
+      const auto& port = ports[ port_index ];
+      if (
+        !port.counted_by_buckets ||
+        port.region != fiat::graph_buffer_region::table)
+      {
+        continue;
+      }
+      const auto placed_span = std::span {placed}.first(placed_count);
+      const auto found       = std::ranges::find(
+        placed_span, port.allocation_identity, &counted_allocation::identity);
+      if (found == placed_span.end())
+      {
+        const std::size_t alignment = std::max(1UZ, port.element_bytes);
+        const auto padded  = std::saturating_add(table_end, alignment - 1UZ);
+        const auto aligned = padded - padded % alignment;
+        placed[ placed_count ].identity = port.allocation_identity;
+        placed[ placed_count ].offset   = vk::DeviceSize {aligned};
+        ++placed_count;
+        table_end = std::saturating_add(aligned, allocation_bytes);
+        layout.offsets[ port_index ] = vk::DeviceSize {aligned};
+      }
+      else
+      {
+        layout.offsets[ port_index ] = found->offset;
+      }
+      layout.counts[ port_index ] = table_count;
+    }
+    layout.requirements.table_bytes = table_end;
+  }
+}
+
 template<
   graph_source GraphSource,
   std::size_t  PortCount,
@@ -352,8 +484,8 @@ template<
 [[nodiscard]]
 auto
 graph_port_layout_of(
-  const std::array<std::uint32_t, ExternalCount>& external_counts)
-  -> graph_port_layout<PortCount>
+  const std::array<std::uint32_t, ExternalCount>& external_counts,
+  std::uint32_t context_group_size) -> graph_port_layout<PortCount>
 {
   constexpr auto graph      = GraphSource {}();
   constexpr auto ports      = flattened_ports(graph.nodes);
@@ -361,7 +493,10 @@ graph_port_layout_of(
   constexpr auto lane_count = runtime_lane_set_of(ports).count;
   if constexpr (lane_count == 0UZ)
   {
-    return graph_port_layout<PortCount> {fixed};
+    auto layout = graph_port_layout<PortCount> {fixed};
+    size_bucket_tables<GraphSource>(
+      layout, external_counts, context_group_size);
+    return layout;
   }
   else
   {
@@ -423,6 +558,8 @@ graph_port_layout_of(
       layout.offsets[ port_index ] = lane_offsets[ lane ];
       layout.counts[ port_index ]  = lane_counts[ lane ];
     }
+    size_bucket_tables<GraphSource>(
+      layout, external_counts, context_group_size);
     return layout;
   }
 }
@@ -506,14 +643,23 @@ validate_node_sizes(
     [ & ](const auto& entry) -> bool {
       const auto& [ size, required, port ] = entry;
       if (port.region == fiat::graph_buffer_region::unbound) { return true; }
+      const bool counted_table =
+        port.counted_by_buckets &&
+        port.region == fiat::graph_buffer_region::table;
+      const vk::DeviceSize held_bytes {
+        counted_table
+          ? std::saturating_mul(std::size_t {size}, sizeof(std::uint32_t))
+          : port.bytes
+      };
       if (
         buckets != 0U &&
         port.region == fiat::graph_buffer_region::table &&
         required == 0U &&
-        vk::DeviceSize {port.bytes} < minimum_table_bytes)
+        held_bytes < minimum_table_bytes)
       {
         return false;
       }
+      if (counted_table && buckets != 0U) { return true; }
       return required != 0U
                ? size == required
                : port.bytes != 0UZ || size == count;
@@ -881,8 +1027,8 @@ workspace_requirements(
   const std::array<std::uint32_t, sizeof...(Elements)> external_counts {
     arrays.size()...,
   };
-  auto layout =
-    graph_port_layout_of<GraphSource, ports.size()>(external_counts);
+  auto layout = graph_port_layout_of<GraphSource, ports.size()>(
+    external_counts, context.group_size());
   add_compact_fallback_bytes<GraphSource>(
     context.device().selected_capabilities(), layout);
   return layout.requirements;
@@ -929,8 +1075,8 @@ record(
   const std::array<vk::DeviceSize, sizeof...(Elements)> external_bytes {
     arrays.size_bytes()...,
   };
-  auto layout =
-    graph_port_layout_of<GraphSource, ports.size()>(external_counts);
+  auto layout = graph_port_layout_of<GraphSource, ports.size()>(
+    external_counts, context.group_size());
   add_compact_fallback_bytes<GraphSource>(
     context.device().selected_capabilities(), layout);
   if (!covers(workspace.sizes(), layout.requirements))

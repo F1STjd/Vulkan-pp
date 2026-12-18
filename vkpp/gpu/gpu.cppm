@@ -2651,4 +2651,197 @@ operator |(const Computation& computation, execute_stage stage)
   -> decltype(auto)
 { return run(stage.context, computation); }
 
+export template<fiat::unsigned_scalar Element>
+struct partitioned
+{
+  device_array<Element>       keys;
+  device_array<std::uint32_t> companions;
+};
+
+template<class Type>
+concept forced_scan_tag =
+  fiat::scan_method_path<Type> && !fiat::collective_path<Type>;
+
+export template<
+  std::uint32_t Buckets,
+  class Key,
+  fiat::collective_path auto  Path,
+  fiat::scan_method_path auto ScanMethod,
+  fiat::scalar auto... Arguments
+>
+struct stable_bucket_partition_call
+{
+  template<fiat::unsigned_scalar KeyElement>
+  [[nodiscard]]
+  auto
+  operator ()(context& context, const device_array<KeyElement>& keys) const
+    -> std::expected<device_array<KeyElement>, error_t>
+  { return partition(context, keys); }
+
+  template<fiat::unsigned_scalar KeyElement>
+  [[nodiscard]]
+  auto
+  operator ()(
+    context&                           context,
+    const device_array<KeyElement>&    keys,
+    const device_array<std::uint32_t>& companions) const
+    -> std::expected<partitioned<KeyElement>, error_t>
+  { return partition(context, keys, companions); }
+
+private:
+  template<fiat::unsigned_scalar KeyElement, fiat::scalar... Extra>
+  [[nodiscard]]
+  auto
+  partition(
+    context&                        context,
+    const device_array<KeyElement>& keys,
+    const device_array<Extra>&... extra) const
+    -> std::expected<
+      std::conditional_t<
+        sizeof...(Extra) == 0UZ,
+        device_array<KeyElement>,
+        partitioned<KeyElement>
+      >,
+      error_t
+    >
+  {
+    static_assert(
+      sizeof...(Extra) <= 1UZ,
+      "vkpp::gpu::stable_bucket_partition carries at most one companion");
+    static_assert(
+      (std::same_as<Extra, std::uint32_t> && ...),
+      "vkpp::gpu::stable_bucket_partition companions are std::uint32_t");
+    if (keys.size() == 0U)
+    {
+      return std::unexpected {make_app_error(app_error_code::invalid_count)};
+    }
+
+    constexpr auto source = [] -> auto {
+      return fiat::stable_bucket_partition<
+        KeyElement,
+        Buckets,
+        sizeof...(extra) == 0UZ ? 0U : 1U,
+        decltype(Path),
+        fiat::default_items_per_invocation,
+        decltype(ScanMethod)
+      >(Key {}, Arguments...);
+    };
+    using output_type = std::conditional_t<
+      sizeof...(Extra) == 0UZ,
+      device_array<KeyElement>,
+      partitioned<KeyElement>
+    >;
+
+    auto keys_out = context.allocate<KeyElement>(keys.size());
+    if (!keys_out) { return std::unexpected {keys_out.error()}; }
+
+    if constexpr (sizeof...(Extra) == 0UZ)
+    {
+      const auto sizes =
+        workspace_requirements(context, source, keys, *keys_out);
+      auto workspace = context.allocate_workspace(sizes);
+      if (!workspace) { return std::unexpected {workspace.error()}; }
+      return run(context, source, *workspace, keys, *keys_out)
+        .transform([ & ] -> output_type { return std::move(*keys_out); });
+    }
+    else
+    {
+      auto companions_out = context.allocate<std::uint32_t>(keys.size());
+      if (!companions_out) { return std::unexpected {companions_out.error()}; }
+      const auto& companion = std::get<0>(std::tie(extra...));
+      const auto  sizes     = workspace_requirements(
+        context, source, keys, companion, *keys_out, *companions_out);
+      auto workspace = context.allocate_workspace(sizes);
+      if (!workspace) { return std::unexpected {workspace.error()}; }
+      return run(
+        context, source, *workspace, keys, companion, *keys_out, *companions_out)
+        .transform([ & ] -> output_type {
+          return {
+            .keys       = std::move(*keys_out),
+            .companions = std::move(*companions_out),
+          };
+        });
+    }
+  }
+};
+
+template<std::uint32_t Buckets, class Key>
+struct stable_bucket_partition_binder
+{
+  template<auto Path, auto ScanMethod, fiat::scalar auto... Arguments>
+  static consteval
+  auto
+  make()
+    -> stable_bucket_partition_call<Buckets, Key, Path, ScanMethod, Arguments...>
+  { return {}; }
+
+  template<auto... Tail>
+  static consteval
+  auto
+  apply()
+  {
+    constexpr auto stored = std::tuple {Tail...};
+    constexpr auto count  = sizeof...(Tail);
+    if constexpr (count == 0UZ)
+    {
+      return make<fiat::device_chosen, fiat::device_chosen>();
+    }
+    else
+    {
+      constexpr auto last = std::get<count - 1UZ>(stored);
+      using last_type     = std::remove_cvref_t<decltype(last)>;
+      if constexpr (forced_scan_tag<last_type>)
+      {
+        if constexpr (count == 1UZ)
+        {
+          return make<fiat::device_chosen, last>();
+        }
+        else
+        {
+          constexpr auto previous = std::get<count - 2UZ>(stored);
+          using previous_type     = std::remove_cvref_t<decltype(previous)>;
+          if constexpr (fiat::collective_path<previous_type>)
+          {
+            return
+              [ & ]<std::size_t... Indexes>(std::index_sequence<Indexes...>) {
+                return make<previous, last, std::get<Indexes>(stored)...>();
+              }(std::make_index_sequence<count - 2UZ> {});
+          }
+          else
+          {
+            return
+              [ & ]<std::size_t... Indexes>(std::index_sequence<Indexes...>) {
+                return make<
+                  fiat::device_chosen,
+                  last,
+                  std::get<Indexes>(stored)...
+                >();
+              }(std::make_index_sequence<count - 1UZ> {});
+          }
+        }
+      }
+      else if constexpr (fiat::collective_path<last_type>)
+      {
+        return [ & ]<std::size_t... Indexes>(std::index_sequence<Indexes...>) {
+          return make<last, fiat::device_chosen, std::get<Indexes>(stored)...>();
+        }(std::make_index_sequence<count - 1UZ> {});
+      }
+      else
+      {
+        return [ & ]<std::size_t... Indexes>(std::index_sequence<Indexes...>) {
+          return make<
+            fiat::device_chosen,
+            fiat::device_chosen,
+            std::get<Indexes>(stored)...
+          >();
+        }(std::make_index_sequence<count> {});
+      }
+    }
+  }
+};
+
+export template<std::uint32_t Buckets, class Key, auto... Tail>
+inline constexpr auto stable_bucket_partition =
+  stable_bucket_partition_binder<Buckets, Key>::template apply<Tail...>();
+
 } // namespace vkpp::gpu
