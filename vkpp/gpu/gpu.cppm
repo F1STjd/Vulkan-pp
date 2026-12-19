@@ -2844,4 +2844,191 @@ export template<std::uint32_t Buckets, class Key, auto... Tail>
 inline constexpr auto stable_bucket_partition =
   stable_bucket_partition_binder<Buckets, Key>::template apply<Tail...>();
 
+template<fiat::scalar Element>
+void
+record_array_copy(
+  vk::raii::CommandBuffer&     command_buffer,
+  const device_array<Element>& source,
+  device_array<Element>&       destination)
+{
+  const vk::BufferCopy region {.size = destination.size_bytes()};
+  command_buffer.copyBuffer(
+    source.buffer().buffer(), destination.buffer().buffer(), region);
+}
+
+export template<
+  fiat::collective_path auto  Path,
+  fiat::scan_method_path auto ScanMethod
+>
+struct radix_sort_call
+{
+  template<fiat::unsigned_scalar KeyElement>
+  [[nodiscard]]
+  auto
+  operator ()(context& context, const device_array<KeyElement>& keys) const
+    -> std::expected<device_array<KeyElement>, error_t>
+  { return sort(context, keys); }
+
+  template<fiat::unsigned_scalar KeyElement>
+  [[nodiscard]]
+  auto
+  operator ()(
+    context&                           context,
+    const device_array<KeyElement>&    keys,
+    const device_array<std::uint32_t>& companions) const
+    -> std::expected<partitioned<KeyElement>, error_t>
+  { return sort(context, keys, companions); }
+
+private:
+  template<fiat::unsigned_scalar KeyElement, fiat::scalar... Extra>
+  [[nodiscard]]
+  auto
+  sort(
+    context&                        context,
+    const device_array<KeyElement>& keys,
+    const device_array<Extra>&... extra) const
+    -> std::expected<
+      std::conditional_t<
+        sizeof...(Extra) == 0UZ,
+        device_array<KeyElement>,
+        partitioned<KeyElement>
+      >,
+      error_t
+    >
+  {
+    static_assert(
+      sizeof...(Extra) <= 1UZ,
+      "vkpp::gpu::radix_sort carries at most one companion");
+    static_assert(
+      (std::same_as<Extra, std::uint32_t> && ...),
+      "vkpp::gpu::radix_sort companions are std::uint32_t");
+
+    if (keys.size() == 0)
+    {
+      return std::unexpected {make_app_error(app_error_code::invalid_count)};
+    }
+    if (((extra.size() != keys.size()) || ...))
+    {
+      return std::unexpected {
+        make_app_error(app_error_code::invalid_data_size),
+      };
+    }
+
+    constexpr auto source = [] -> auto {
+      return fiat::radix_sort<
+        KeyElement,
+        8U,
+        sizeof...(Extra) == 0UZ ? 0U : 1U,
+        decltype(Path),
+        fiat::default_items_per_invocation,
+        decltype(ScanMethod)
+      >();
+    };
+    using output_type = std::conditional_t<
+      sizeof...(Extra) == 0UZ,
+      device_array<KeyElement>,
+      partitioned<KeyElement>
+    >;
+
+    auto keys_out = context.allocate<KeyElement>(keys.size());
+    if (!keys_out) { return std::unexpected {keys_out.error()}; }
+
+    if constexpr (sizeof...(Extra) == 0UZ)
+    {
+      const auto sizes     = workspace_requirements(context, source, *keys_out);
+      auto       workspace = context.allocate_workspace(sizes);
+      if (!workspace) { return std::unexpected {workspace.error()}; }
+      return submit_and_wait(
+        context,
+        [ & ](vk::raii::CommandBuffer& command_buffer)
+          -> std::expected<void, error_t> {
+          record_array_copy(command_buffer, keys, *keys_out);
+          record_barrier(command_buffer, copy_write_to_compute);
+          if (
+            auto error =
+              record(command_buffer, context, source, *workspace, *keys_out);
+            !error)
+          {
+            return error;
+          }
+          record_barrier(command_buffer, compute_write_to_any_read);
+          return {};
+        })
+        .transform([ & ] -> output_type { return std::move(*keys_out); });
+    }
+    else
+    {
+      auto companions_out = context.allocate<std::uint32_t>(keys.size());
+      if (!companions_out) { return std::unexpected {companions_out.error()}; }
+      const auto& companion = std::get<0>(std::tie(extra...));
+      const auto  sizes =
+        workspace_requirements(context, source, *keys_out, *companions_out);
+      auto workspace = context.allocate_workspace(sizes);
+      if (!workspace) { return std::unexpected {workspace.error()}; }
+      return submit_and_wait(
+        context,
+        [ & ](vk::raii::CommandBuffer& command_buffer)
+          -> std::expected<void, error_t> {
+          record_array_copy(command_buffer, keys, *keys_out);
+          record_array_copy(command_buffer, companion, *companions_out);
+          record_barrier(command_buffer, copy_write_to_compute);
+          if (
+            auto error = record(
+              command_buffer,
+              context,
+              source,
+              *workspace,
+              *keys_out,
+              *companions_out);
+            !error)
+          {
+            return error;
+          }
+          record_barrier(command_buffer, compute_write_to_any_read);
+          return {};
+        })
+        .transform([ & ] -> output_type {
+          return {
+            std::move(*keys_out),
+            std::move(*companions_out),
+          };
+        });
+    }
+  }
+};
+
+template<auto... Tags>
+consteval
+auto
+make_radix_sort()
+{
+  static_assert(
+    sizeof...(Tags) <= 2UZ,
+    "vkpp::gpu::radix_sort takes at most a collective path and a scan method");
+
+  if constexpr (sizeof...(Tags) == 0UZ)
+  {
+    return radix_sort_call<fiat::device_chosen, fiat::device_chosen> {};
+  }
+  else if constexpr (sizeof...(Tags) == 2UZ)
+  {
+    return radix_sort_call<Tags...> {};
+  }
+  else
+  {
+    constexpr auto tag = std::get<0UZ>(std::tuple {Tags...});
+    if constexpr (forced_scan_tag<std::remove_cvref_t<decltype(tag)>>)
+    {
+      return radix_sort_call<fiat::device_chosen, tag> {};
+    }
+    else
+    {
+      return radix_sort_call<tag, fiat::device_chosen> {};
+    }
+  }
+}
+
+export template<auto... Tags>
+inline constexpr auto radix_sort = make_radix_sort<Tags...>();
+
 } // namespace vkpp::gpu
