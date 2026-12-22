@@ -1346,6 +1346,12 @@ inline constexpr std::string_view transform_with_mismatch {
   "uniform, arguments...)"
 };
 
+inline constexpr std::string_view zip_transform_mismatch {
+  "this vkpp::gpu::zip_transform cannot run: pass the callable, then at least "
+  "two device_arrays of one element type, then runtime arguments of that "
+  "element type, and the callable must take (one value per array, arguments...)"
+};
+
 inline constexpr std::string_view foreach_mismatch {
   "this fiat::for_each cannot run on this soa_array: the callable must take "
   "(traced_struct<Element>&, runtime scalar arguments...) and every runtime "
@@ -1695,6 +1701,176 @@ auto
 run(
   context&                                                context,
   const transform_with_pipeline<Element, Uniform, Stage>& computation)
+  -> std::expected<device_array<Element>, error_t>
+{ return run_into_new_array<Element>(context, computation); }
+
+export template<fiat::scalar Element, class Stage>
+class zip_transform_pipeline
+{
+public:
+  using input_array = std::reference_wrapper<const device_array<Element>>;
+
+  explicit zip_transform_pipeline(
+    std::array<input_array, Stage::input_count> inputs, Stage stage)
+  : inputs_ {inputs}, stage_ {std::move(stage)}
+  {}
+
+  [[nodiscard]]
+  auto
+  source() const noexcept -> const device_array<Element>&
+  { return inputs_.front(); }
+
+  [[nodiscard]]
+  auto
+  inputs() const noexcept -> const std::array<input_array, Stage::input_count>&
+  { return inputs_; }
+
+  [[nodiscard]]
+  auto
+  stage() const noexcept -> const Stage&
+  { return stage_; }
+
+private:
+  std::array<input_array, Stage::input_count> inputs_;
+  Stage                                       stage_;
+};
+
+template<class Operand>
+inline constexpr bool is_device_array {false};
+
+template<fiat::scalar Element>
+inline constexpr bool is_device_array<device_array<Element>> {true};
+
+template<fiat::scalar Element>
+auto
+array_element_of(const device_array<Element>&) -> std::type_identity<Element>;
+
+template<class... Operands>
+consteval
+auto
+leading_array_count() -> std::size_t
+{
+  constexpr std::array<bool, sizeof...(Operands)> flags {
+    is_device_array<Operands>...,
+  };
+  return std::ranges::subrange {flags.begin(), std::ranges::find(flags, false)}
+    .size();
+}
+
+template<
+  class Callable,
+  class Operands,
+  std::size_t... Inputs,
+  std::size_t... Arguments
+>
+[[nodiscard]]
+auto
+make_zip_transform_pipeline(
+  Callable        callable,
+  const Operands& operands,
+  std::index_sequence<Inputs...>,
+  std::index_sequence<Arguments...>)
+{
+  constexpr std::size_t input_count {sizeof...(Inputs)};
+  using element =
+    typename decltype(array_element_of(std::get<0UZ>(operands)))::type;
+  using stage_type = decltype(fiat::zip_transform(
+    std::cw<input_count>,
+    callable,
+    std::get<input_count + Arguments>(operands)...));
+
+  if constexpr (
+    !(std::same_as<
+        std::remove_cvref_t<std::tuple_element_t<Inputs, Operands>>,
+        device_array<element>
+      > &&
+      ...) ||
+    !fiat::archetype_stage<stage_type, element>)
+  {
+    static_assert(false, zip_transform_mismatch);
+  }
+  else
+  {
+    return zip_transform_pipeline<element, stage_type> {
+      {std::cref(std::get<Inputs>(operands))...},
+      fiat::zip_transform(
+        std::cw<input_count>,
+        callable,
+        std::get<input_count + Arguments>(operands)...),
+    };
+  }
+}
+
+export
+template<class Callable, class... Operands>
+[[nodiscard]]
+auto
+zip_transform(Callable callable, const Operands&... operands)
+{
+  constexpr std::size_t input_count {leading_array_count<Operands...>()};
+  static_assert(
+    input_count >= 2UZ &&
+      (0UZ + ... + std::size_t {is_device_array<Operands>}) == input_count,
+    zip_transform_mismatch);
+  return make_zip_transform_pipeline(
+    callable,
+    std::forward_as_tuple(operands...),
+    std::make_index_sequence<input_count> {},
+    std::make_index_sequence<sizeof...(Operands) - input_count> {});
+}
+
+export
+template<fiat::scalar Element, class Stage>
+[[nodiscard]]
+auto
+record(
+  vk::raii::CommandBuffer&                      command_buffer,
+  context&                                      context,
+  const zip_transform_pipeline<Element, Stage>& computation,
+  device_array<Element>& output) -> std::expected<void, error_t>
+{
+  return std::apply(
+    [ & ](const auto&... inputs) -> std::expected<void, error_t> {
+      return record_kernel<Element>(
+        command_buffer,
+        context,
+        computation.stage(),
+        {},
+        inputs.get()...,
+        output);
+    },
+    computation.inputs());
+}
+
+export
+template<fiat::scalar Element, class Stage>
+[[nodiscard]]
+auto
+run(
+  context&                                      context,
+  const zip_transform_pipeline<Element, Stage>& computation,
+  device_array<Element>& output) -> std::expected<void, error_t>
+{
+  return submit_and_wait(
+    context,
+    [ & ](
+      vk::raii::CommandBuffer& command_buffer) -> std::expected<void, error_t> {
+      if (
+        auto error = record(command_buffer, context, computation, output);
+        !error)
+      {
+        return error;
+      }
+      record_barrier(command_buffer, compute_write_to_any_read);
+      return {};
+    });
+}
+
+export
+template<fiat::scalar Element, class Stage>
+[[nodiscard]]
+auto
+run(context& context, const zip_transform_pipeline<Element, Stage>& computation)
   -> std::expected<device_array<Element>, error_t>
 { return run_into_new_array<Element>(context, computation); }
 
