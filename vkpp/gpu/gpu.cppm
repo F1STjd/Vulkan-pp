@@ -440,6 +440,13 @@ template<class Stage>
 inline constexpr std::uint32_t companions_of<Stage> {Stage::companions};
 
 template<class Stage>
+inline constexpr std::size_t input_count_of {1UZ};
+
+template<class Stage>
+  requires requires { Stage::input_count; }
+inline constexpr std::size_t input_count_of<Stage> {Stage::input_count};
+
+template<class Stage>
 inline constexpr std::uint32_t items_of {};
 
 template<class Stage>
@@ -485,7 +492,7 @@ can_use_subgroup_collective(
     if (!scalar_supported) { return false; }
   }
   const bool uses_element_subgroup_ops =
-    skeleton == fiat::skeleton_kind::reduce ||
+    fiat::is_reduce_skeleton(skeleton) ||
     skeleton == fiat::skeleton_kind::inclusive_scan ||
     skeleton == fiat::skeleton_kind::exclusive_scan;
   if (
@@ -502,7 +509,7 @@ can_use_subgroup_collective(
   {
     return false;
   }
-  if (skeleton == fiat::skeleton_kind::reduce)
+  if (fiat::is_reduce_skeleton(skeleton))
   {
     constexpr vk::SubgroupFeatureFlags required {
       vk::SubgroupFeatureFlagBits::eBasic |
@@ -613,7 +620,7 @@ resolve_collective_selection(
     };
   }
   const bool needs_full_subgroups =
-    skeleton == fiat::skeleton_kind::reduce ||
+    fiat::is_reduce_skeleton(skeleton) ||
     skeleton == fiat::skeleton_kind::inclusive_scan ||
     skeleton == fiat::skeleton_kind::exclusive_scan ||
     skeleton == fiat::skeleton_kind::stable_scatter ||
@@ -1988,14 +1995,23 @@ export template<fiat::scalar Element, fiat::archetype_stage<Element> Stage>
 class sink_pipeline
 {
 public:
-  explicit sink_pipeline(const device_array<Element>& source, Stage stage)
-  : source_ {source}, stage_ {std::move(stage)}
+  using input_array = std::reference_wrapper<const device_array<Element>>;
+
+  explicit sink_pipeline(
+    std::array<input_array, input_count_of<Stage>> inputs, Stage stage)
+  : inputs_ {inputs}, stage_ {std::move(stage)}
   {}
 
   [[nodiscard]]
   auto
   source() const noexcept -> const device_array<Element>&
-  { return source_; }
+  { return inputs_.front(); }
+
+  [[nodiscard]]
+  auto
+  inputs() const noexcept
+    -> const std::array<input_array, input_count_of<Stage>>&
+  { return inputs_; }
 
   [[nodiscard]]
   auto
@@ -2003,9 +2019,24 @@ public:
   { return stage_; }
 
 private:
-  const device_array<Element>& source_;
-  Stage                        stage_;
+  std::array<input_array, input_count_of<Stage>> inputs_;
+  Stage                                          stage_;
 };
+
+template<fiat::scalar Element, class Stage, class Inputs>
+[[nodiscard]]
+auto
+make_sink_pipeline(const Inputs& inputs, Stage stage)
+{
+  if constexpr (!fiat::archetype_stage<Stage, Element>)
+  {
+    static_assert(false, stage_mismatch);
+  }
+  else
+  {
+    return sink_pipeline<Element, Stage> {inputs, std::move(stage)};
+  }
+}
 
 export
 template<fiat::scalar Element, class Stage>
@@ -2022,7 +2053,10 @@ operator |(const device_array<Element>& source, Stage stage)
   }
   else if constexpr (Stage::kind == fiat::stage_class::sink)
   {
-    return sink_pipeline<Element, Stage> {source, std::move(stage)};
+    return sink_pipeline<Element, Stage> {
+      {std::cref(source)},
+      std::move(stage),
+    };
   }
   else
   {
@@ -2041,13 +2075,29 @@ operator |(const transform_pipeline<Element, Operation>& current, Next next)
 { return current.source() | (current.stage() | std::move(next)); }
 
 export
+template<fiat::scalar Element, class ZipStage, class Next>
+  requires (
+    Next::kind == fiat::stage_class::sink &&
+    requires(ZipStage zip, Next next) { zip | next; })
+[[nodiscard]]
+auto
+operator |(const zip_transform_pipeline<Element, ZipStage>& current, Next next)
+{
+  return make_sink_pipeline<Element>(
+    current.inputs(), current.stage() | std::move(next));
+}
+
+export
 template<fiat::scalar Element, class Stage, class Next>
 [[nodiscard]]
 auto
 operator |(
   const sink_pipeline<Element, Stage>& current,
   fiat::transform_stage<Next>          next)
-{ return current.source() | (current.stage() | std::move(next)); }
+{
+  return make_sink_pipeline<Element>(
+    current.inputs(), current.stage() | std::move(next));
+}
 
 export
 template<fiat::scalar Element, class Stage, class Next>
@@ -2065,7 +2115,9 @@ template<fiat::scalar Element, class Stage, fiat::collective_path Path>
 [[nodiscard]]
 auto
 operator |(const sink_pipeline<Element, Stage>& current, Path path)
-{ return current.source() | (current.stage() | path); }
+{
+  return make_sink_pipeline<Element>(current.inputs(), current.stage() | path);
+}
 
 export
 template<fiat::scalar Element, class Stage, fiat::collective_path Path>
@@ -2240,9 +2292,37 @@ workspace_requirements(const context&, const Computation& computation)
   return fiat::workspace_of<std::remove_cvref_t<decltype(computation.stage())>>;
 }
 
+template<fiat::scalar Element, std::size_t Count>
+[[nodiscard]]
+auto
+input_addresses(
+  context& context,
+  const std::array<std::reference_wrapper<const device_array<Element>>, Count>&
+    inputs) -> std::expected<std::array<std::uint64_t, Count>, error_t>
+{
+  const std::uint32_t count = inputs.front().get().size();
+  if (
+    !std::ranges::all_of(
+      inputs,
+      std::bind_front(std::equal_to {}, count),
+      &device_array<Element>::size))
+  {
+    return std::unexpected {make_app_error(app_error_code::invalid_data_size)};
+  }
+
+  std::array<std::uint64_t, Count> addresses {};
+  for (auto&& [ input, address ] : std::views::zip(inputs, addresses))
+  {
+    const auto view = input.get().addressed_view(context.device());
+    if (!view) { return std::unexpected {view.error()}; }
+    address = view->device_address();
+  }
+  return addresses;
+}
+
 export
 template<fiat::scalar Element, class Stage>
-  requires (Stage::skeleton == fiat::skeleton_kind::reduce)
+  requires (fiat::is_reduce_skeleton(Stage::skeleton))
 [[nodiscard]]
 auto
 record(
@@ -2254,12 +2334,12 @@ record(
   const auto regions = bind_workspace<Stage>(workspace);
   if (!regions) { return std::unexpected {regions.error()}; }
 
-  const auto source = computation.source().addressed_view(context.device());
-  if (!source) { return std::unexpected {source.error()}; }
+  const auto inputs = input_addresses(context, computation.inputs());
+  if (!inputs) { return std::unexpected {inputs.error()}; }
 
   port_addresses<Element, Stage> addresses {};
-  addresses[ 0UZ ] = source->device_address();
-  addresses[ 1UZ ] =
+  std::ranges::copy(*inputs, addresses.begin());
+  addresses[ input_count_of<Stage> ] =
     workspace.address(workspace_region::scratch) +
     fiat::partial_result_offset<Element>;
   std::ranges::copy(
@@ -2298,7 +2378,7 @@ record_sink_result(
 
 export
 template<fiat::scalar Element, class Stage>
-  requires (Stage::skeleton == fiat::skeleton_kind::reduce)
+  requires (fiat::is_reduce_skeleton(Stage::skeleton))
 [[nodiscard]]
 auto
 run(
@@ -2325,7 +2405,7 @@ run(
 
 export
 template<fiat::scalar Element, class Stage>
-  requires (Stage::skeleton == fiat::skeleton_kind::reduce)
+  requires (fiat::is_reduce_skeleton(Stage::skeleton))
 [[nodiscard]]
 auto
 run(context& context, const sink_pipeline<Element, Stage>& computation)
@@ -2334,7 +2414,7 @@ run(context& context, const sink_pipeline<Element, Stage>& computation)
 
 export
 template<fiat::scalar Element, class Stage>
-  requires (Stage::skeleton == fiat::skeleton_kind::reduce)
+  requires (fiat::is_reduce_skeleton(Stage::skeleton))
 [[nodiscard]]
 auto
 operator |(const sink_pipeline<Element, Stage>& computation, keep_stage stage)
@@ -2351,12 +2431,12 @@ operator |(const sink_pipeline<Element, Stage>& computation, keep_stage stage)
       const auto regions = bind_workspace<Stage>(context.default_workspace());
       if (!regions) { return std::unexpected {regions.error()}; }
 
-      const auto source = computation.source().addressed_view(context.device());
-      if (!source) { return std::unexpected {source.error()}; }
+      const auto inputs = input_addresses(context, computation.inputs());
+      if (!inputs) { return std::unexpected {inputs.error()}; }
 
       port_addresses<Element, Stage> addresses {};
-      addresses[ 0UZ ] = source->device_address();
-      addresses[ 1UZ ] = slot->address();
+      std::ranges::copy(*inputs, addresses.begin());
+      addresses[ input_count_of<Stage> ] = slot->address();
       std::ranges::copy(
         *regions, std::span {addresses}.last(regions->size()).begin());
 
@@ -2392,7 +2472,7 @@ export
 template<fiat::scalar Element, class Stage>
   requires (
     result_port_size<Element, Stage> != 0U &&
-    Stage::skeleton != fiat::skeleton_kind::reduce)
+    !fiat::is_reduce_skeleton(Stage::skeleton))
 [[nodiscard]]
 auto
 record(
@@ -2418,7 +2498,7 @@ export
 template<fiat::scalar Element, class Stage>
   requires (
     result_port_size<Element, Stage> != 0U &&
-    Stage::skeleton != fiat::skeleton_kind::reduce)
+    !fiat::is_reduce_skeleton(Stage::skeleton))
 [[nodiscard]]
 auto
 run(
@@ -2446,7 +2526,7 @@ export
 template<fiat::scalar Element, class Stage>
   requires (
     result_port_size<Element, Stage> != 0U &&
-    Stage::skeleton != fiat::skeleton_kind::reduce)
+    !fiat::is_reduce_skeleton(Stage::skeleton))
 [[nodiscard]]
 auto
 run(context& context, const sink_pipeline<Element, Stage>& computation)
