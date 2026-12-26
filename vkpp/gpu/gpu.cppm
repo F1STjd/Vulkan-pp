@@ -861,7 +861,7 @@ public:
       }
     }
 
-    std::array<specialization_constant, 6UZ> specialization_entries {
+    std::array<specialization_constant, 7UZ> specialization_entries {
       specialization_constant {
         .id    = fiat::group_size_constant_id,
         .value = specialization_values[ fiat::group_size_constant_id ],
@@ -907,6 +907,14 @@ public:
       specialization_entries[ specialization_count ] = {
         .id    = fiat::spin_limit_constant_id,
         .value = specialization_values[ fiat::spin_limit_constant_id ],
+      };
+      ++specialization_count;
+    }
+    if constexpr (Stage::skeleton == fiat::skeleton_kind::stencil)
+    {
+      specialization_entries[ specialization_count ] = {
+        .id    = fiat::stencil_group_size_y_constant_id,
+        .value = Stage::schedule.group_size_y,
       };
       ++specialization_count;
     }

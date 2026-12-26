@@ -215,6 +215,8 @@ template<fiat::scalar Element, fiat::archetype_stage<Element> Stage>
 using port_addresses =
   std::array<std::uint64_t, fiat::skeleton_push_of<Stage, Element>.ports>;
 
+inline constexpr std::uint32_t grid_2d_group_count_y_limit {65'535U};
+
 constexpr
 auto
 word_at(std::uint32_t offset) -> std::size_t
@@ -284,25 +286,64 @@ record_kernel(
   const Stage&                          stage,
   const port_addresses<Element, Stage>& addresses,
   std::uint32_t                         count,
-  std::optional<fiat::scan_method>      effective_scan = std::nullopt)
-  -> std::expected<void, error_t>
+  std::optional<fiat::scan_method>      effective_scan = std::nullopt,
+  std::uint32_t                         grid_width     = 0U,
+  std::uint32_t grid_height = 0U) -> std::expected<void, error_t>
 {
   static_assert(
     (Stage::dispatches.size() == 1UZ &&
       Stage::dispatches.front().extent == fiat::dispatch_extent::per_element) ||
+      (Stage::dispatches.size() == 1UZ &&
+        Stage::dispatches.front().extent == fiat::dispatch_extent::grid_2d) ||
       std::ranges::all_of(
         Stage::dispatches,
         [](const fiat::dispatch_rule& rule) -> bool {
           return rule.extent == fiat::dispatch_extent::grid_stride &&
                  rule.maximum_groups == Stage::dispatches.front().maximum_groups;
         }),
-    "record_kernel records one per_element dispatch or grid_stride dispatches "
-    "that share maximum_groups");
+    "record_kernel records one per_element dispatch, one 2D grid dispatch or "
+    "grid_stride dispatches that share maximum_groups");
 
   constexpr auto layout = fiat::skeleton_push_of<Stage, Element>;
   constexpr auto rule   = Stage::dispatches.front();
   auto           words  = fill_dispatch_push<Element>(stage, addresses, count);
   const std::uint32_t tile_size = stage_tile_size<Stage>(context.group_size());
+  if constexpr (rule.extent == fiat::dispatch_extent::grid_2d)
+  {
+    if (
+      grid_width == 0U ||
+      grid_height == 0U ||
+      std::uint64_t {grid_width} * grid_height != count)
+    {
+      return std::unexpected {
+        make_app_error(app_error_code::invalid_data_size),
+      };
+    }
+    words[ word_at(layout.count_offset()) ] = grid_width;
+    words[ word_at(layout.first_offset()) ] = grid_height;
+    auto kernel = context.template kernel<Element, Stage>();
+    if (!kernel) { return std::unexpected {kernel.error()}; }
+    constexpr std::uint32_t group_size_x = Stage::schedule.group_size;
+    constexpr std::uint32_t group_size_y = Stage::schedule.group_size_y;
+    const std::uint32_t groups_x = divide_rounding_up(grid_width, group_size_x);
+    const std::uint32_t groups_y =
+      divide_rounding_up(grid_height, group_size_y);
+    if (
+      groups_x > context.max_group_count() ||
+      groups_y > grid_2d_group_count_y_limit)
+    {
+      return std::unexpected {
+        make_app_error(app_error_code::feature_not_supported),
+      };
+    }
+
+    command_buffer.bindPipeline(
+      vk::PipelineBindPoint::eCompute, *kernel->get().pipeline());
+    push_compute<descriptor_table_backend::classic>(
+      command_buffer, kernel->get(), words);
+    dispatch(command_buffer, groups_x, groups_y);
+    return {};
+  }
   if constexpr (
     fiat::supports_chained_scan(Stage::skeleton) &&
     sizeof(Element) == sizeof(std::uint32_t))

@@ -29,6 +29,9 @@ concept graph_source =
   } &&
   is_fiat_graph<std::remove_cvref_t<decltype(GraphSource {}())>>;
 
+template<graph_source GraphSource>
+inline constexpr auto graph_of = GraphSource {}();
+
 template<class Node>
 struct graph_node_traits;
 
@@ -162,19 +165,26 @@ sorted_node_order(const fiat::graph_analysis<NodeCount, PortCount>& analysis)
   return order;
 }
 
+template<graph_source GraphSource>
+inline constexpr auto graph_ports_of =
+  flattened_ports(graph_of<GraphSource>.nodes);
+
+template<graph_source GraphSource>
+inline constexpr auto external_ids_of = external_allocation_ids<
+  external_allocation_count(graph_ports_of<GraphSource>)
+>(graph_ports_of<GraphSource>);
+
 template<graph_source GraphSource, std::size_t NodeIndex, std::size_t PortIndex>
 consteval
 auto
 external_index_of() -> std::size_t
 {
-  constexpr auto graph = GraphSource {}();
-  constexpr auto ports = flattened_ports(graph.nodes);
-  constexpr auto external_ids =
-    external_allocation_ids<external_allocation_count(ports)>(ports);
-  const auto& port  = std::get<NodeIndex>(graph.nodes).bound_ports[ PortIndex ];
-  const auto  found = std::ranges::find(external_ids, port.allocation_identity);
+  const auto& port =
+    std::get<NodeIndex>(graph_of<GraphSource>.nodes).bound_ports[ PortIndex ];
+  const auto found =
+    std::ranges::find(external_ids_of<GraphSource>, port.allocation_identity);
   return static_cast<std::size_t>(
-    std::ranges::distance(external_ids.begin(), found));
+    std::ranges::distance(external_ids_of<GraphSource>.begin(), found));
 }
 
 template<
@@ -187,12 +197,12 @@ consteval
 void
 validate_node_port_types(std::index_sequence<PortIndices...>)
 {
-  constexpr auto graph = GraphSource {}();
+  constexpr auto graph = graph_of<GraphSource>;
   using node_type      = std::tuple_element_t<NodeIndex, decltype(graph.nodes)>;
   using ports          = typename node_type::ports;
   (
     [] -> void {
-      constexpr auto node = std::get<NodeIndex>(GraphSource {}().nodes);
+      constexpr auto node = std::get<NodeIndex>(graph_of<GraphSource>.nodes);
       if constexpr (
         node.bound_ports[ PortIndices ].region ==
         fiat::graph_buffer_region::external)
@@ -220,7 +230,7 @@ consteval
 void
 validate_graph_port_types(std::index_sequence<NodeIndices...>)
 {
-  constexpr auto graph = GraphSource {}();
+  constexpr auto graph = graph_of<GraphSource>;
   (validate_node_port_types<GraphSource, ExternalTuple, NodeIndices>(
      std::make_index_sequence<
        std::tuple_element_t<NodeIndices, decltype(graph.nodes)>::port_count
@@ -849,6 +859,8 @@ record_graph_node(
   const std::array<vk::DeviceAddress, ExternalCount>& external_address,
   const std::array<std::uint32_t, ExternalCount>&     external_counts,
   const graph_port_layout<PortCount>&                 layout,
+  std::uint32_t                                       grid_width,
+  std::uint32_t                                       grid_height,
   std::index_sequence<PortIndices...>) -> std::expected<void, error_t>
 {
   constexpr auto graph = GraphSource {}();
@@ -990,7 +1002,14 @@ record_graph_node(
     std::span {addresses}.last(resolved.regions.size()).begin());
 
   return record_kernel<element_type>(
-    command_buffer, context, node.stage, addresses, count, effective_scan);
+    command_buffer,
+    context,
+    node.stage,
+    addresses,
+    count,
+    effective_scan,
+    grid_width,
+    grid_height);
 }
 
 template<graph_source GraphSource, std::size_t PortCount>
@@ -1045,8 +1064,28 @@ auto
 record(
   vk::raii::CommandBuffer& command_buffer,
   Context&                 context,
+  GraphSource              source,
+  workspace&               workspace,
+  const device_array<Elements>&... arrays) -> std::expected<void, error_t>
+{
+  return record_graph(
+    command_buffer, context, source, workspace, 0U, 0U, arrays...);
+}
+
+template<
+  std::same_as<context> Context,
+  graph_source          GraphSource,
+  fiat::scalar... Elements
+>
+[[nodiscard]]
+auto
+record_graph(
+  vk::raii::CommandBuffer& command_buffer,
+  Context&                 context,
   GraphSource,
-  workspace& workspace,
+  workspace&    workspace,
+  std::uint32_t grid_width,
+  std::uint32_t grid_height,
   const device_array<Elements>&... arrays) -> std::expected<void, error_t>
 {
   constexpr auto graph          = GraphSource {}();
@@ -1151,6 +1190,8 @@ record(
           external_addresses,
           external_counts,
           layout,
+          grid_width,
+          grid_height,
           std::make_index_sequence<node_type::port_count> {});
       }(),
       ...);
@@ -1211,5 +1252,193 @@ execute(
     "call vkpp::gpu::run");
   return run(context, source, context.default_workspace(), arrays...);
 }
+
+export template<fiat::scalar Element>
+class grid_view
+{
+public:
+  using element_type = Element;
+
+  constexpr grid_view(
+    device_array<Element>& array,
+    std::uint32_t          width,
+    std::uint32_t          height) noexcept
+  : array_ {array}, width_ {width}, height_ {height}
+  {}
+
+  [[nodiscard]]
+  constexpr
+  auto
+  array() const noexcept -> device_array<Element>&
+  { return array_; }
+
+  [[nodiscard]]
+  constexpr
+  auto
+  width() const noexcept -> std::uint32_t
+  { return width_; }
+
+  [[nodiscard]]
+  constexpr
+  auto
+  height() const noexcept -> std::uint32_t
+  { return height_; }
+
+private:
+  device_array<Element>& array_;
+  std::uint32_t          width_ {};
+  std::uint32_t          height_ {};
+};
+
+export
+template<fiat::scalar Element>
+constexpr auto
+grid(
+  device_array<Element>& array,
+  std::uint32_t          width,
+  std::uint32_t          height) noexcept -> grid_view<Element>
+{ return grid_view<Element> {array, width, height}; }
+
+template<fiat::scalar... Elements>
+[[nodiscard]]
+auto
+grid_extents_match(const grid_view<Elements>&... grids) -> bool
+{
+  if constexpr (sizeof...(Elements) == 0UZ) { return false; }
+  else
+  {
+    const std::array<std::uint32_t, sizeof...(Elements)> widths {
+      grids.width()...,
+    };
+    const std::array<std::uint32_t, sizeof...(Elements)> heights {
+      grids.height()...,
+    };
+    const std::array<std::uint32_t, sizeof...(Elements)> counts {
+      grids.array().size()...,
+    };
+    const std::uint32_t width  = widths.front();
+    const std::uint32_t height = heights.front();
+    return width >= 1U &&
+           height >= 1U &&
+           std::uint64_t {width} * height <=
+             std::numeric_limits<std::uint32_t>::max() &&
+           std::ranges::all_of(
+             widths,
+             [ width ](std::uint32_t value) -> bool { return value == width; }) &&
+           std::ranges::all_of(
+             heights,
+             [ height ](std::uint32_t value) -> bool {
+               return value == height;
+             }) &&
+           std::ranges::all_of(counts, [ & ](std::uint32_t value) -> bool {
+             return std::uint64_t {value} == std::uint64_t {width} * height;
+           });
+  }
+}
+
+export
+template<
+  std::same_as<context> Context,
+  graph_source          GraphSource,
+  fiat::scalar... Elements
+>
+[[nodiscard]]
+auto
+record(
+  vk::raii::CommandBuffer& command_buffer,
+  Context&                 context,
+  GraphSource              source,
+  workspace&               workspace,
+  const grid_view<Elements>&... grids) -> std::expected<void, error_t>
+{
+  if (!grid_extents_match(grids...))
+  {
+    return std::unexpected {make_app_error(app_error_code::invalid_data_size)};
+  }
+
+  const std::array<std::uint32_t, sizeof...(Elements)> widths {
+    grids.width()...,
+  };
+  const std::array<std::uint32_t, sizeof...(Elements)> heights {
+    grids.height()...,
+  };
+  return record_graph(
+    command_buffer,
+    context,
+    source,
+    workspace,
+    widths.front(),
+    heights.front(),
+    grids.array()...);
+}
+
+export
+template<
+  std::same_as<context> Context,
+  graph_source          GraphSource,
+  fiat::scalar... Elements
+>
+[[nodiscard]]
+auto
+run(
+  Context&    context,
+  GraphSource source,
+  workspace&  workspace,
+  const grid_view<Elements>&... grids) -> std::expected<void, error_t>
+{
+  return submit_and_wait(
+    context,
+    [ & ](
+      vk::raii::CommandBuffer& command_buffer) -> std::expected<void, error_t> {
+      if (
+        auto error =
+          record(command_buffer, context, source, workspace, grids...);
+        !error)
+      {
+        return error;
+      }
+      record_barrier(command_buffer, compute_write_to_any_read);
+      return {};
+    });
+}
+
+export
+template<
+  std::same_as<context> Context,
+  graph_source          GraphSource,
+  fiat::scalar... Elements
+>
+[[nodiscard]]
+auto
+execute(
+  Context& context, GraphSource source, const grid_view<Elements>&... grids)
+  -> std::expected<void, error_t>
+{
+  constexpr auto graph = GraphSource {}();
+  static_assert(
+    !has_ping_pong(graph),
+    "this fiat graph uses ping-pong buffers; size a workspace with "
+    "vkpp::gpu::workspace_requirements, allocate it and call "
+    "vkpp::gpu::run");
+  static_assert(
+    covers(default_workspace_sizes, graph.analysis.requirements),
+    "this fiat graph exceeds the default workspace; allocate a workspace and "
+    "call vkpp::gpu::run");
+  return run(context, source, context.default_workspace(), grids...);
+}
+
+export
+template<
+  std::same_as<context> Context,
+  graph_source          GraphSource,
+  fiat::scalar... Elements
+>
+[[nodiscard]]
+auto
+workspace_requirements(
+  const Context& context,
+  GraphSource    source,
+  const grid_view<Elements>&... grids) -> workspace_sizes
+{ return workspace_requirements(context, source, grids.array()...); }
 
 } // namespace vkpp::gpu
