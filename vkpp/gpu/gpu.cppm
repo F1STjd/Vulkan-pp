@@ -910,13 +910,16 @@ public:
       };
       ++specialization_count;
     }
-    if constexpr (Stage::skeleton == fiat::skeleton_kind::stencil)
+    if constexpr (requires { Stage::skeleton; })
     {
-      specialization_entries[ specialization_count ] = {
-        .id    = fiat::stencil_group_size_y_constant_id,
-        .value = Stage::schedule.group_size_y,
-      };
-      ++specialization_count;
+      if constexpr (Stage::skeleton == fiat::skeleton_kind::stencil)
+      {
+        specialization_entries[ specialization_count ] = {
+          .id    = fiat::stencil_group_size_y_constant_id,
+          .value = Stage::schedule.group_size_y,
+        };
+        ++specialization_count;
+      }
     }
     const auto specialization =
       std::span<const specialization_constant> {specialization_entries}.first(
@@ -955,6 +958,28 @@ public:
   auto
   kernel_count() const noexcept -> std::size_t
   { return kernels_.size(); }
+
+  template<class Range>
+  [[nodiscard]]
+  auto
+  upload(Range&& elements) -> std::expected<
+    device_array<std::remove_cvref_t<std::ranges::range_value_t<Range>>>,
+    error_t
+  >
+    requires (
+      std::ranges::contiguous_range<Range> &&
+      fiat::scalar<std::remove_cvref_t<std::ranges::range_value_t<Range>>> &&
+      !std::same_as<
+        std::remove_cvref_t<Range>,
+        std::span<const std::remove_cvref_t<std::ranges::range_value_t<Range>>>
+      >)
+  {
+    using element = std::remove_cvref_t<std::ranges::range_value_t<Range>>;
+    return upload<element>(std::span<const element> {
+      std::ranges::data(elements),
+      std::ranges::size(elements),
+    });
+  }
 
   template<fiat::scalar Element>
   [[nodiscard]]
@@ -3104,9 +3129,27 @@ struct stable_bucket_partition_binder
   }
 };
 
-export template<std::uint32_t Buckets, class Key, auto... Tail>
-inline constexpr auto stable_bucket_partition =
-  stable_bucket_partition_binder<Buckets, Key>::template apply<Tail...>();
+export
+template<std::uint32_t Buckets, class Key, auto... Tail>
+[[nodiscard]]
+consteval auto
+stable_bucket_partition()
+{
+  return stable_bucket_partition_binder<Buckets, Key>::template apply<Tail...>();
+}
+
+export
+template<class Key, auto Shift, auto... Tail>
+  requires requires { Key::bits; }
+[[nodiscard]]
+consteval auto
+stable_bucket_partition()
+{
+  return stable_bucket_partition_binder<(1U << Key::bits), Key>::template apply<
+    Shift,
+    Tail...
+  >();
+}
 
 template<fiat::scalar Element>
 void
@@ -3122,7 +3165,8 @@ record_array_copy(
 
 export template<
   fiat::collective_path auto  Path,
-  fiat::scan_method_path auto ScanMethod
+  fiat::scan_method_path auto ScanMethod,
+  std::uint32_t               DigitBits = 8U
 >
 struct radix_sort_call
 {
@@ -3181,7 +3225,7 @@ private:
     constexpr auto source = [] -> auto {
       return fiat::radix_sort<
         KeyElement,
-        8U,
+        DigitBits,
         sizeof...(Extra) == 0UZ ? 0U : 1U,
         decltype(Path),
         fiat::default_items_per_invocation,
@@ -3261,38 +3305,160 @@ private:
   }
 };
 
-template<auto... Tags>
-consteval
-auto
-make_radix_sort()
+struct radix_sort_t
 {
-  static_assert(
-    sizeof...(Tags) <= 2UZ,
-    "vkpp::gpu::radix_sort takes at most a collective path and a scan method");
+  template<fiat::unsigned_scalar KeyElement, class... Rest>
+  [[nodiscard]]
+  auto
+  operator ()(
+    context& context, const device_array<KeyElement>& keys, const Rest&... rest)
+    const
+  {
+    constexpr std::size_t companion_count {
+      [] consteval -> std::size_t {
+        std::size_t count {};
+        (
+          [ & ] {
+            if constexpr (
+              std::same_as<
+                std::remove_cvref_t<Rest>,
+                device_array<std::uint32_t>
+              >)
+            {
+              ++count;
+            }
+          }(),
+          ...);
+        return count;
+      }(),
+    };
+    static_assert(
+      companion_count <= 1UZ,
+      "vkpp::gpu::radix_sort carries at most one companion");
 
-  if constexpr (sizeof...(Tags) == 0UZ)
-  {
-    return radix_sort_call<fiat::device_chosen, fiat::device_chosen> {};
-  }
-  else if constexpr (sizeof...(Tags) == 2UZ)
-  {
-    return radix_sort_call<Tags...> {};
-  }
-  else
-  {
-    constexpr auto tag = std::get<0UZ>(std::tuple {Tags...});
-    if constexpr (forced_scan_tag<std::remove_cvref_t<decltype(tag)>>)
-    {
-      return radix_sort_call<fiat::device_chosen, tag> {};
-    }
+    using rest_types = std::tuple<std::remove_cvref_t<Rest>...>;
+    constexpr bool companion_first {
+      [] consteval -> bool {
+        if constexpr (sizeof...(Rest) == 0UZ) { return false; }
+        else
+        {
+          return std::same_as<
+            std::tuple_element_t<0UZ, rest_types>,
+            device_array<std::uint32_t>
+          >;
+        }
+      }(),
+    };
+    static_assert(
+      companion_count == 0UZ || companion_first,
+      "vkpp::gpu::radix_sort takes the companion array begore its tags");
+
+    constexpr std::uint32_t digit_tags {
+      (0U + ... + (fiat::digit_width_tag<std::remove_cvref_t<Rest>> ? 1U : 0U)),
+    };
+    constexpr std::uint32_t path_tags {
+      (0U +
+        ... +
+        (fiat::collective_path<std::remove_cvref_t<Rest>> &&
+              !fiat::scan_method_path<std::remove_cvref_t<Rest>>
+            ? 1U
+            : 0U)),
+    };
+    constexpr std::uint32_t scan_tags {
+      (0U +
+        ... +
+        (fiat::scan_method_path<std::remove_cvref_t<Rest>> &&
+              !fiat::collective_path<std::remove_cvref_t<Rest>>
+            ? 1U
+            : 0U)),
+    };
+    constexpr std::uint32_t default_tags {
+      (0U +
+        ... +
+        (std::same_as<std::remove_cvref_t<Rest>, fiat::device_chosen_t>
+            ? 1U
+            : 0U)),
+    };
+    static_assert(
+      digit_tags <= 1U, "vkpp::gpu::radix_sort takes at most one fiat::digit");
+    static_assert(
+      path_tags <= 1U,
+      "vkpp::gpu::radix_sort takes at most one collective path");
+    static_assert(
+      scan_tags <= 1U, "vkpp::gpu::radix_sort takes at most one scan method");
+    static_assert(
+      digit_tags +
+          path_tags +
+          scan_tags +
+          default_tags +
+          static_cast<std::uint32_t>(companion_count) ==
+        sizeof...(Rest),
+      "vkpp::gpu::radix_sort trailing arguments are one companion array and "
+      "tags: a fiat::digit, a collective path or a scan method");
+
+    constexpr std::uint32_t digit_bits {
+      [] consteval -> std::uint32_t {
+        std::uint32_t value {8U};
+        (
+          [ & ] {
+            if constexpr (fiat::digit_width_tag<std::remove_cvref_t<Rest>>)
+            {
+              value = std::remove_cvref_t<Rest>::bits;
+            }
+          }(),
+          ...);
+        return value;
+      }(),
+    };
+
+    using path_type = decltype([ & ] consteval {
+      if constexpr (path_tags == 0U) { return fiat::device_chosen; }
+      else
+      {
+        return std::get<0UZ>(std::tuple_cat([ & ] {
+          if constexpr (
+            fiat::collective_path<std::remove_cvref_t<Rest>> &&
+            !fiat::scan_method_path<std::remove_cvref_t<Rest>>)
+          {
+            return std::tuple {rest};
+          }
+          else
+          {
+            return std::tuple {};
+          }
+        }()...));
+      }
+    }());
+    using scan_type = decltype([ & ] consteval {
+      if constexpr (scan_tags == 0U) { return fiat::device_chosen; }
+      else
+      {
+        return std::get<0UZ>(std::tuple_cat([ & ] {
+          if constexpr (
+            fiat::scan_method_path<std::remove_cvref_t<Rest>> &&
+            !fiat::collective_path<std::remove_cvref_t<Rest>>)
+          {
+            return std::tuple {rest};
+          }
+          else
+          {
+            return std::tuple {};
+          }
+        }()...));
+      }
+    }());
+
+    constexpr auto call =
+      radix_sort_call<path_type {}, scan_type {}, digit_bits> {};
+
+    if constexpr (companion_count == 0UZ) { return call(context, keys); }
     else
     {
-      return radix_sort_call<tag, fiat::device_chosen> {};
+      return call(context, keys, std::get<0UZ>(std::tie(rest...)));
     }
   }
-}
+};
 
-export template<auto... Tags>
-inline constexpr auto radix_sort = make_radix_sort<Tags...>();
+export inline constexpr radix_sort_t radix_sort {};
 
 } // namespace vkpp::gpu
