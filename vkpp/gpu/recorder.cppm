@@ -163,6 +163,22 @@ clear_chained_workspace(
   record_barrier(command_buffer, transfer_write_to_compute);
 }
 
+void
+clear_scratch_counter(
+  vk::raii::CommandBuffer& command_buffer,
+  const workspace&         workspace,
+  std::size_t              scratch_offset)
+{
+  record_barrier(command_buffer, compute_to_transfer_write);
+  command_buffer.fillBuffer(
+    workspace.buffer().buffer(),
+    workspace.offset(workspace_region::scratch) +
+      vk::DeviceSize {scratch_offset},
+    sizeof(std::uint32_t),
+    0U);
+  record_barrier(command_buffer, transfer_write_to_compute);
+}
+
 template<std::same_as<context> Context, std::invocable<std::uint32_t> MakePush>
 void
 record_chunks(
@@ -173,6 +189,7 @@ record_chunks(
   std::uint32_t            tile_size,
   MakePush&&               make_push)
 {
+  if (count == 0) { return; }
   command_buffer.bindPipeline(
     vk::PipelineBindPoint::eCompute, *compute.pipeline());
   const auto stride = static_cast<std::uint32_t>(std::min(
@@ -470,7 +487,7 @@ record_kernel(
   if (
     const auto failed = std::ranges::find_if(
       bound, [](const auto& address) -> bool { return !address.has_value(); });
-    !failed)
+    failed != bound.end())
   {
     return std::unexpected {failed->error()};
   }

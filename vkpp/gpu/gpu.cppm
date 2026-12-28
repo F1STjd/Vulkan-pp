@@ -673,7 +673,7 @@ struct cached_kernel
   std::uint64_t                          fingerprint {};
   std::string_view                       entry {};
   std::span<const std::uint32_t>         words {};
-  std::array<std::uint32_t, 6UZ>         specialization {};
+  std::array<std::uint32_t, 7UZ>         specialization {};
   std::optional<fiat::collective_method> collective {};
   std::optional<fiat::scan_method>       scan {};
   compute_pipeline                       pipeline {};
@@ -769,6 +769,14 @@ public:
         make_app_error(app_error_code::feature_not_supported),
       };
     }
+    if (
+      std::uint64_t {group_size} * Stage::schedule.group_size_y >
+      capabilities().maximum_workgroup_invocations)
+    {
+      return std::unexpected {
+        make_app_error(app_error_code::feature_not_supported),
+      };
+    }
 
     collective_selection selection {};
     if constexpr (requires { traits::subgroup_words; })
@@ -822,13 +830,24 @@ public:
       uses_lookback
         ? device_.selected_capabilities().chained_scan_spin_limit
         : 0U;
-    const std::array<std::uint32_t, 6UZ> specialization_values {
+    constexpr std::uint32_t group_size_y = [] -> std::uint32_t {
+      if constexpr (requires { Stage::schedule.group_size_y; })
+      {
+        return Stage::schedule.group_size_y;
+      }
+      else
+      {
+        return 1U;
+      }
+    }();
+    const std::array<std::uint32_t, 7UZ> specialization_values {
       group_size,
       buckets_of<Stage>,
       companions_of<Stage>,
       items_of<Stage>,
       slots_of<Stage>(capabilities(), group_size),
       spin_limit,
+      group_size_y,
     };
 
     const auto found = std::ranges::find_if(
@@ -1159,7 +1178,8 @@ public:
 
   [[nodiscard]]
   auto
-  allocate_workspace(const workspace_sizes& sizes)
+  allocate_workspace(
+    const workspace_sizes& sizes, not_zero_initialized_t = not_zero_initialized)
     -> std::expected<workspace, error_t>
   {
     const auto bytes = workspace_bytes(sizes);
@@ -1167,7 +1187,20 @@ public:
     {
       return std::unexpected {make_app_error(app_error_code::invalid_count)};
     }
-    return create_workspace(device_, pool_, sizes);
+    return create_workspace(device_, pool_, sizes, false);
+  }
+
+  [[nodiscard]]
+  auto
+  allocate_workspace(const workspace_sizes& sizes, zero_initialized_t)
+    -> std::expected<workspace, error_t>
+  {
+    const auto bytes = workspace_bytes(sizes);
+    if (bytes == 0U || bytes > capabilities().maximum_buffer_size)
+    {
+      return std::unexpected {make_app_error(app_error_code::invalid_count)};
+    }
+    return create_workspace(device_, pool_, sizes, true);
   }
 
   [[nodiscard]]
@@ -1266,24 +1299,32 @@ private:
   static
   auto
   create_workspace(
-    device_context& device, command_pool& pool, const workspace_sizes& sizes)
-    -> std::expected<workspace, error_t>
+    device_context&        device,
+    command_pool&          pool,
+    const workspace_sizes& sizes,
+    bool                   zero_initialize) -> std::expected<workspace, error_t>
   {
-    const std::vector<std::byte> zeros(
-      static_cast<std::size_t>(workspace_bytes(sizes)));
-    return upload_device_local_buffer(
-      buffer_upload_create_info_for<buffer_kind::device_address> {
-        .device = device,
-        .pool   = pool,
-        .bytes  = std::span {zeros},
-      })
-      .and_then(
-        [ & ](
-          device_address_buffer&& buffer) -> std::expected<workspace, error_t> {
-          const auto view = buffer.addressed_view(device);
-          if (!view) { return std::unexpected {view.error()}; }
-          return workspace {std::move(buffer), sizes, view->device_address()};
+    const auto bytes = workspace_bytes(sizes);
+    auto created     = [ & ] -> std::expected<device_address_buffer, error_t> {
+      if (!zero_initialize)
+      {
+        return device_address_buffer::create(device.allocator(), bytes);
+      }
+      const std::vector<std::byte> zeros(static_cast<std::size_t>(bytes));
+      return upload_device_local_buffer(
+        buffer_upload_create_info_for<buffer_kind::device_address> {
+          .device = device,
+          .pool   = pool,
+          .bytes  = std::span {zeros},
         });
+    }();
+    return std::move(created).and_then(
+      [ & ](
+        device_address_buffer&& buffer) -> std::expected<workspace, error_t> {
+        const auto view = buffer.addressed_view(device);
+        if (!view) { return std::unexpected {view.error()}; }
+        return workspace {std::move(buffer), sizes, view->device_address()};
+      });
   }
 
   [[nodiscard]]
@@ -1318,7 +1359,7 @@ private:
     const auto group_size = std::bit_floor(clamped_group_size);
 
     auto default_workspace =
-      create_workspace(*device, *pool, default_workspace_sizes);
+      create_workspace(*device, *pool, default_workspace_sizes, false);
     if (!default_workspace)
     {
       return std::unexpected {default_workspace.error()};
@@ -2220,23 +2261,33 @@ record(
       sizeof(Element));
     if (!resolved) { return std::unexpected {resolved.error()}; }
     effective_scan = *resolved;
-    if constexpr (sizeof(Element) == sizeof(std::uint32_t))
-    {
-      if (*effective_scan == fiat::scan_method::chained_scan)
-      {
-        clear_chained_workspace<Stage>(
-          command_buffer,
-          context.group_size(),
-          workspace,
-          0UZ,
-          computation.source().size());
-      }
-    }
   }
   return bind_workspace<Stage>(workspace, effective_scan)
     .and_then(
       [ & ](const region_addresses<Stage>& regions)
         -> std::expected<void, error_t> {
+        if constexpr (
+          fiat::supports_chained_scan(Stage::skeleton) &&
+          sizeof(Element) == sizeof(std::uint32_t))
+        {
+          if (*effective_scan == fiat::scan_method::chained_scan)
+          {
+            clear_chained_workspace<Stage>(
+              command_buffer,
+              context.group_size(),
+              workspace,
+              0UZ,
+              computation.source().size());
+          }
+        }
+        if constexpr (fiat::supports_chained_scan(Stage::skeleton))
+        {
+          if (*effective_scan != fiat::scan_method::chained_scan)
+          {
+            clear_scratch_counter(command_buffer, workspace, 0UZ);
+          }
+        }
+
         return record_kernel<Element>(
           command_buffer,
           context,
@@ -2367,6 +2418,7 @@ record(
   const auto regions = bind_workspace<Stage>(workspace);
   if (!regions) { return std::unexpected {regions.error()}; }
 
+  clear_scratch_counter(command_buffer, workspace, 0UZ);
   const auto inputs = input_addresses(context, computation.inputs());
   if (!inputs) { return std::unexpected {inputs.error()}; }
 
@@ -2464,6 +2516,7 @@ operator |(const sink_pipeline<Element, Stage>& computation, keep_stage stage)
       const auto regions = bind_workspace<Stage>(context.default_workspace());
       if (!regions) { return std::unexpected {regions.error()}; }
 
+      clear_scratch_counter(command_buffer, context.default_workspace(), 0UZ);
       const auto inputs = input_addresses(context, computation.inputs());
       if (!inputs) { return std::unexpected {inputs.error()}; }
 
@@ -2712,7 +2765,7 @@ record_select_fused(
 {
   const auto regions = bind_workspace<CompactStage>(workspace);
   if (!regions) { return std::unexpected {regions.error()}; }
-  record_barrier(command_buffer, compute_reuse);
+
   clear_chained_workspace<CompactStage>(
     command_buffer,
     context.group_size(),
@@ -3351,7 +3404,7 @@ struct radix_sort_t
     };
     static_assert(
       companion_count == 0UZ || companion_first,
-      "vkpp::gpu::radix_sort takes the companion array begore its tags");
+      "vkpp::gpu::radix_sort takes the companion array before its tags");
 
     constexpr std::uint32_t digit_tags {
       (0U + ... + (fiat::digit_width_tag<std::remove_cvref_t<Rest>> ? 1U : 0U)),
@@ -3386,6 +3439,9 @@ struct radix_sort_t
       "vkpp::gpu::radix_sort takes at most one collective path");
     static_assert(
       scan_tags <= 1U, "vkpp::gpu::radix_sort takes at most one scan method");
+    static_assert(
+      default_tags <= 1U,
+      "vkpp::gpu::radix_sort takes at most one fiat::device_chosen tag");
     static_assert(
       digit_tags +
           path_tags +

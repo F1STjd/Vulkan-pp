@@ -174,6 +174,7 @@ export struct compute_capabilities
   std::uint32_t                maximum_push_constants_size {};
   vk::DeviceSize               maximum_buffer_size {};
   std::array<std::uint32_t, 3> maximum_workgroup_size {};
+  std::uint32_t                maximum_workgroup_invocations {};
   float                        timestamp_period {};
   std::uint32_t                timestamp_valid_bits {};
   bool                         maintenance9 {false};

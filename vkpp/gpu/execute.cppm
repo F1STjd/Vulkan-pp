@@ -698,13 +698,19 @@ validate_node_sizes(
     });
 }
 
-template<graph_source GraphSource, std::size_t NodeIndex>
+template<
+  graph_source GraphSource,
+  std::size_t  NodeIndex,
+  std::size_t  ExternalCount
+>
 [[nodiscard]]
 auto
 compact_temporary_offset(
   const auto& selected,
   const graph_port_layout<flattened_ports(GraphSource {}().nodes).size()>&
-    layout) -> vk::DeviceSize
+                                                  layout,
+  const std::array<std::uint32_t, ExternalCount>& external_counts)
+  -> vk::DeviceSize
 {
   constexpr auto graph       = GraphSource {}();
   constexpr auto first_ports = std::apply(
@@ -738,9 +744,15 @@ compact_temporary_offset(
                   fiat::compact_method::fallback_chain);
             if (may_fall_back)
             {
+              constexpr auto ports    = flattened_ports(graph.nodes);
+              constexpr auto external = external_indices<ExternalCount>(ports);
+              constexpr auto port     = first_ports[ Index ];
+              const std::uint32_t temporary_count =
+                ports[ port ].region == fiat::graph_buffer_region::external
+                  ? external_counts[ external[ port ] ]
+                  : layout.counts[ port ];
               const vk::DeviceSize bytes {
-                vk::DeviceSize {layout.counts[ first_ports[ Index ] ]} *
-                  sizeof(std::uint32_t),
+                vk::DeviceSize {temporary_count} * sizeof(std::uint32_t),
               };
               offset = (offset + bytes * 2UZ + 15UZ) / 16UZ * 16UZ;
             }
@@ -800,7 +812,7 @@ record_graph_compact_fallback(
     [ & ](const auto& scan_stage) -> std::expected<void, error_t> {
     using scan_type = std::remove_cvref_t<decltype(scan_stage)>;
     const auto scan = resolve_scan_selection(
-      context.device.selected_capabilities(),
+      context.device().selected_capabilities(),
       scan_type::schedule.scan,
       false,
       scan_type::schedule.items_per_invocation,
@@ -814,6 +826,13 @@ record_graph_compact_fallback(
         workspace,
         graph.analysis.workspace_offsets[ NodeIndex ].chained,
         count);
+    }
+    else
+    {
+      clear_scratch_counter(
+        command_buffer,
+        workspace,
+        graph.analysis.workspace_offsets[ NodeIndex ].scratch);
     }
     const auto regions = node_region_addresses<scan_type>(
       workspace, graph.analysis.workspace_offsets[ NodeIndex ], *scan);
@@ -940,6 +959,13 @@ record_graph_node(
         graph.analysis.workspace_offsets[ NodeIndex ].chained,
         count);
     }
+    else
+    {
+      clear_scratch_counter(
+        command_buffer,
+        workspace,
+        graph.analysis.workspace_offsets[ NodeIndex ].scratch);
+    }
   }
   else if constexpr (stage_type::skeleton == fiat::skeleton_kind::compact)
   {
@@ -992,7 +1018,7 @@ record_graph_node(
         addresses[ 1 ],
         addresses[ 2 ],
         compact_temporary_offset<GraphSource, NodeIndex>(
-          context.device().selected_capabilities(), layout),
+          context.device().selected_capabilities(), layout, external_counts),
         count);
     }
     clear_chained_workspace<stage_type>(
@@ -1024,6 +1050,13 @@ record_graph_node(
     resolved.regions,
     std::span {addresses}.last(resolved.regions.size()).begin());
 
+  if constexpr (fiat::is_reduce_skeleton(stage_type::skeleton))
+  {
+    clear_scratch_counter(
+      command_buffer,
+      workspace,
+      graph.analysis.workspace_offsets[ NodeIndex ].scratch);
+  }
   return record_kernel<element_type>(
     command_buffer,
     context,
@@ -1036,15 +1069,21 @@ record_graph_node(
     inner_size);
 }
 
-template<graph_source GraphSource, std::size_t PortCount>
+template<
+  graph_source GraphSource,
+  std::size_t  PortCount,
+  std::size_t  ExternalCount
+>
 void
 add_compact_fallback_bytes(
-  const auto& selected, graph_port_layout<PortCount>& layout)
+  const auto&                                     selected,
+  graph_port_layout<PortCount>&                   layout,
+  const std::array<std::uint32_t, ExternalCount>& external_counts)
 {
   const vk::DeviceSize end = compact_temporary_offset<
     GraphSource,
     std::tuple_size_v<decltype(GraphSource {}().nodes)>
-  >(selected, layout);
+  >(selected, layout, external_counts);
   layout.requirements.scratch_bytes =
     std::max(layout.requirements.scratch_bytes, static_cast<std::size_t>(end));
 }
@@ -1073,7 +1112,7 @@ workspace_requirements(
   auto layout = graph_port_layout_of<GraphSource, ports.size()>(
     external_counts, context.group_size());
   add_compact_fallback_bytes<GraphSource>(
-    context.device().selected_capabilities(), layout);
+    context.device().selected_capabilities(), layout, external_counts);
   return layout.requirements;
 }
 
@@ -1146,7 +1185,7 @@ record_graph(
   auto layout = graph_port_layout_of<GraphSource, ports.size()>(
     external_counts, context.group_size());
   add_compact_fallback_bytes<GraphSource>(
-    context.device().selected_capabilities(), layout);
+    context.device().selected_capabilities(), layout, external_counts);
   if (!covers(workspace.sizes(), layout.requirements))
   {
     return std::unexpected {make_app_error(app_error_code::invalid_data_size)};

@@ -971,9 +971,10 @@ private:
           limits.maxComputeWorkGroupSize[ 1 ],
           limits.maxComputeWorkGroupSize[ 2 ],
         },
-      .timestamp_period     = limits.timestampPeriod,
-      .timestamp_valid_bits = timestamp_valid_bits,
-      .maintenance9         = maintenance9_feature.maintenance9 == vk::True,
+      .maximum_workgroup_invocations = limits.maxComputeWorkGroupInvocations,
+      .timestamp_period              = limits.timestampPeriod,
+      .timestamp_valid_bits          = timestamp_valid_bits,
+      .maintenance9 = maintenance9_feature.maintenance9 == vk::True,
     };
     if (output.cooperative_matrix)
     {

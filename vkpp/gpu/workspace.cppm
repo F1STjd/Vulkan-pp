@@ -32,6 +32,20 @@ inline constexpr std::array workspace_regions {
 
 inline constexpr vk::DeviceSize region_alignment {16U};
 
+export struct zero_initialized_t
+{
+  explicit zero_initialized_t() = default;
+};
+
+export inline constexpr zero_initialized_t zero_initialized {};
+
+export struct not_zero_initialized_t
+{
+  explicit not_zero_initialized_t() = default;
+};
+
+export inline constexpr not_zero_initialized_t not_zero_initialized {};
+
 inline constexpr workspace_sizes default_workspace_sizes {
   .scratch_bytes = fiat::detail::partial_scratch_bytes_for<std::uint64_t>,
   .chained_bytes =
