@@ -75,6 +75,24 @@ node_first_ports() -> std::array<std::size_t, sizeof...(Nodes)>
 
 consteval
 auto
+has_contract(const auto& graph) -> bool
+{
+  bool found {false};
+  std::apply(
+    [ & ](const auto&... node) -> void {
+      ((found =
+           found ||
+           graph_node_traits<
+             std::remove_cvref_t<decltype(node)>
+           >::stage_type::skeleton == fiat::skeleton_kind::contract),
+        ...);
+    },
+    graph.nodes);
+  return found;
+}
+
+consteval
+auto
 has_ping_pong(const auto& graph) -> bool
 {
   if (graph.analysis.final_allocation.has_value()) { return true; }
@@ -670,6 +688,10 @@ validate_node_sizes(
         return false;
       }
       if (counted_table && buckets != 0U) { return true; }
+      if constexpr (stage_type::skeleton == fiat::skeleton_kind::contract)
+      {
+        return true;
+      }
       return required != 0U
                ? size == required
                : port.bytes != 0UZ || size == count;
@@ -861,6 +883,7 @@ record_graph_node(
   const graph_port_layout<PortCount>&                 layout,
   std::uint32_t                                       grid_width,
   std::uint32_t                                       grid_height,
+  std::uint32_t                                       inner_size,
   std::index_sequence<PortIndices...>) -> std::expected<void, error_t>
 {
   constexpr auto graph = GraphSource {}();
@@ -1009,7 +1032,8 @@ record_graph_node(
     count,
     effective_scan,
     grid_width,
-    grid_height);
+    grid_height,
+    inner_size);
 }
 
 template<graph_source GraphSource, std::size_t PortCount>
@@ -1068,8 +1092,12 @@ record(
   workspace&               workspace,
   const device_array<Elements>&... arrays) -> std::expected<void, error_t>
 {
+  constexpr auto graph = GraphSource {}();
+  static_assert(
+    !has_contract(graph),
+    "this fiat graph is a contraction; pass vkpp::gpu::matrix views");
   return record_graph(
-    command_buffer, context, source, workspace, 0U, 0U, arrays...);
+    command_buffer, context, source, workspace, 0U, 0U, 0U, arrays...);
 }
 
 template<
@@ -1086,6 +1114,7 @@ record_graph(
   workspace&    workspace,
   std::uint32_t grid_width,
   std::uint32_t grid_height,
+  std::uint32_t inner_size,
   const device_array<Elements>&... arrays) -> std::expected<void, error_t>
 {
   constexpr auto graph          = GraphSource {}();
@@ -1192,6 +1221,7 @@ record_graph(
           layout,
           grid_width,
           grid_height,
+          inner_size,
           std::make_index_sequence<node_type::port_count> {});
       }(),
       ...);
@@ -1351,6 +1381,11 @@ record(
   workspace&               workspace,
   const grid_view<Elements>&... grids) -> std::expected<void, error_t>
 {
+  constexpr auto graph = GraphSource {}();
+  static_assert(
+    !has_contract(graph),
+    "this fiat graph is a contraction; pass vkpp::gpu::matrix views");
+
   if (!grid_extents_match(grids...))
   {
     return std::unexpected {make_app_error(app_error_code::invalid_data_size)};
@@ -1369,6 +1404,7 @@ record(
     workspace,
     widths.front(),
     heights.front(),
+    0U,
     grids.array()...);
 }
 
@@ -1440,5 +1476,208 @@ workspace_requirements(
   GraphSource    source,
   const grid_view<Elements>&... grids) -> workspace_sizes
 { return workspace_requirements(context, source, grids.array()...); }
+
+export template<fiat::scalar Element>
+class matrix_view
+{
+public:
+  using element_type = Element;
+
+  constexpr matrix_view(
+    device_array<Element>& array,
+    std::uint32_t          rows,
+    std::uint32_t          columns) noexcept
+  : array_ {array}, rows_ {rows}, columns_ {columns}
+  {}
+
+  [[nodiscard]]
+  constexpr
+  auto
+  array() const noexcept -> device_array<Element>&
+  { return array_; }
+
+  [[nodiscard]]
+  constexpr
+  auto
+  rows() const noexcept -> std::uint32_t
+  { return rows_; }
+
+  [[nodiscard]]
+  constexpr
+  auto
+  columns() const noexcept -> std::uint32_t
+  { return columns_; }
+
+private:
+  device_array<Element>& array_;
+  std::uint32_t          rows_ {};
+  std::uint32_t          columns_ {};
+};
+
+export
+template<fiat::scalar Element>
+constexpr auto
+matrix(
+  device_array<Element>& array,
+  std::uint32_t          rows,
+  std::uint32_t          columns) noexcept -> matrix_view<Element>
+{ return matrix_view<Element> {array, rows, columns}; }
+
+template<fiat::scalar Left, fiat::scalar Right, fiat::scalar Output>
+[[nodiscard]]
+auto
+matrix_extents_match(
+  const matrix_view<Left>&   left,
+  const matrix_view<Right>&  right,
+  const matrix_view<Output>& output) -> bool
+{
+  const std::uint32_t output_rows    = left.rows();
+  const std::uint32_t inner_size     = left.columns();
+  const std::uint32_t output_columns = right.columns();
+  const auto fits = [](std::uint32_t rows, std::uint32_t columns) -> bool {
+    return rows >= 1U &&
+           columns >= 1U &&
+           std::uint64_t {rows} * columns <=
+             std::numeric_limits<std::uint32_t>::max();
+  };
+  return fits(output_rows, inner_size) &&
+         fits(inner_size, output_columns) &&
+         fits(output_rows, output_columns) &&
+         right.rows() == inner_size &&
+         output.rows() == output_rows &&
+         output.columns() == output_columns &&
+         std::uint64_t {left.array().size()} ==
+           std::uint64_t {output_rows} * inner_size &&
+         std::uint64_t {right.array().size()} ==
+           std::uint64_t {inner_size} * output_columns &&
+         std::uint64_t {output.array().size()} ==
+           std::uint64_t {output_rows} * output_columns;
+}
+
+export
+template<
+  std::same_as<context> Context,
+  graph_source          GraphSource,
+  fiat::scalar          Left,
+  fiat::scalar          Right,
+  fiat::scalar          Output
+>
+[[nodiscard]]
+auto
+record(
+  vk::raii::CommandBuffer&   command_buffer,
+  Context&                   context,
+  GraphSource                source,
+  workspace&                 workspace,
+  const matrix_view<Left>&   left,
+  const matrix_view<Right>&  right,
+  const matrix_view<Output>& output) -> std::expected<void, error_t>
+{
+  constexpr auto graph = GraphSource {}();
+  static_assert(
+    has_contract(graph),
+    "vkpp::gpu::matrix views are the arguments of a contraction graph");
+  if (!matrix_extents_match(left, right, output))
+  {
+    return std::unexpected {make_app_error(app_error_code::invalid_data_size)};
+  }
+
+  return record_graph(
+    command_buffer,
+    context,
+    source,
+    workspace,
+    right.columns(),
+    left.rows(),
+    left.columns(),
+    left.array(),
+    right.array(),
+    output.array());
+}
+
+export
+template<
+  std::same_as<context> Context,
+  graph_source          GraphSource,
+  fiat::scalar          Left,
+  fiat::scalar          Right,
+  fiat::scalar          Output
+>
+[[nodiscard]]
+auto
+run(
+  Context&                   context,
+  GraphSource                source,
+  workspace&                 workspace,
+  const matrix_view<Left>&   left,
+  const matrix_view<Right>&  right,
+  const matrix_view<Output>& output) -> std::expected<void, error_t>
+{
+  return submit_and_wait(
+    context,
+    [ & ](
+      vk::raii::CommandBuffer& command_buffer) -> std::expected<void, error_t> {
+      if (
+        auto error = record(
+          command_buffer, context, source, workspace, left, right, output);
+        !error)
+      {
+        return error;
+      }
+      record_barrier(command_buffer, compute_write_to_any_read);
+      return {};
+    });
+}
+
+export
+template<
+  std::same_as<context> Context,
+  graph_source          GraphSource,
+  fiat::scalar          Left,
+  fiat::scalar          Right,
+  fiat::scalar          Output
+>
+[[nodiscard]]
+auto
+execute(
+  Context&                   context,
+  GraphSource                source,
+  const matrix_view<Left>&   left,
+  const matrix_view<Right>&  right,
+  const matrix_view<Output>& output) -> std::expected<void, error_t>
+{
+  constexpr auto graph = GraphSource {}();
+  static_assert(
+    !has_ping_pong(graph),
+    "this fiat graph uses ping-pong buffers; size a workspace with "
+    "vkpp::gpu::workspace_requirements, allocate it and call vkpp::gpu::run");
+  static_assert(
+    covers(default_workspace_sizes, graph.analysis.requirements),
+    "this fiat graph exceeds the default workspace; allocate a workspace and "
+    "call vkpp::gpu::run");
+
+  return run(context, source, context.default_workspace(), left, right, output);
+}
+
+export
+template<
+  std::same_as<context> Context,
+  graph_source          GraphSource,
+  fiat::scalar          Left,
+  fiat::scalar          Right,
+  fiat::scalar          Output
+>
+[[nodiscard]]
+auto
+workspace_requirements(
+  const Context&             context,
+  GraphSource                source,
+  const matrix_view<Left>&   left,
+  const matrix_view<Right>&  right,
+  const matrix_view<Output>& output) -> workspace_sizes
+{
+  return workspace_requirements(
+    context, source, left.array(), right.array(), output.array());
+}
 
 } // namespace vkpp::gpu

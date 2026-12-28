@@ -288,7 +288,8 @@ record_kernel(
   std::uint32_t                         count,
   std::optional<fiat::scan_method>      effective_scan = std::nullopt,
   std::uint32_t                         grid_width     = 0U,
-  std::uint32_t grid_height = 0U) -> std::expected<void, error_t>
+  std::uint32_t                         grid_height    = 0U,
+  std::uint32_t inner_size = 0U) -> std::expected<void, error_t>
 {
   static_assert(
     (Stage::dispatches.size() == 1UZ &&
@@ -310,7 +311,17 @@ record_kernel(
   const std::uint32_t tile_size = stage_tile_size<Stage>(context.group_size());
   if constexpr (rule.extent == fiat::dispatch_extent::grid_2d)
   {
-    if (
+    if constexpr (Stage::skeleton == fiat::skeleton_kind::contract)
+    {
+      if (grid_width == 0U || grid_height == 0U || inner_size == 0U)
+      {
+        return std::unexpected {
+          make_app_error(app_error_code::invalid_data_size),
+        };
+      }
+      words[ word_at(layout.argument_offset()) ] = inner_size;
+    }
+    else if (
       grid_width == 0U ||
       grid_height == 0U ||
       std::uint64_t {grid_width} * grid_height != count)
