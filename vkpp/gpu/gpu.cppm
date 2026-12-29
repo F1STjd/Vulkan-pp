@@ -761,7 +761,25 @@ public:
     const std::string_view entry {entry_name.data(), entry_name.size()};
     constexpr std::optional<fiat::collective_method> collective =
       collective_request_of<Stage>;
-    const std::uint32_t group_size = stage_group_size<Stage>(group_size_);
+    std::uint32_t group_size = stage_group_size<Stage>(group_size_);
+    std::optional<cooperative_matrix_tile> cooperative_tile {};
+    if constexpr (requires { Stage::skeleton; } && fiat::scalar<Element>)
+    {
+      if constexpr (
+        Stage::skeleton == fiat::skeleton_kind::contract &&
+        std::same_as<Element, fiat::float16>)
+      {
+        cooperative_tile = choose_cooperative_matrix_tile(capabilities());
+        if (!cooperative_tile)
+        {
+          return std::unexpected {
+            make_app_error(app_error_code::feature_not_supported),
+          };
+        }
+
+        group_size = capabilities().subgroup_size;
+      }
+    }
 
     if (group_size > capabilities().maximum_workgroup_size[ 0 ])
     {
@@ -816,6 +834,12 @@ public:
       }
       return traits::words;
     }();
+
+    if (cooperative_tile)
+    {
+      selection.stage_flags =
+        vk::PipelineShaderStageCreateFlagBits::eRequireFullSubgroups;
+    }
 
     const std::uint64_t fingerprint   = fiat::fingerprint(module_words);
     const bool          uses_lookback = [ & ] -> bool {
@@ -880,7 +904,7 @@ public:
       }
     }
 
-    std::array<specialization_constant, 7UZ> specialization_entries {
+    std::array<specialization_constant, 10UZ> specialization_entries {
       specialization_constant {
         .id    = fiat::group_size_constant_id,
         .value = specialization_values[ fiat::group_size_constant_id ],
@@ -940,6 +964,26 @@ public:
         ++specialization_count;
       }
     }
+
+    if (cooperative_tile)
+    {
+      specialization_entries[ specialization_count ] = {
+        .id    = fiat::contract_tile_rows_constant_id,
+        .value = cooperative_tile->rows,
+      };
+      ++specialization_count;
+      specialization_entries[ specialization_count ] = {
+        .id    = fiat::contract_tile_columns_constant_id,
+        .value = cooperative_tile->columns,
+      };
+      ++specialization_count;
+      specialization_entries[ specialization_count ] = {
+        .id    = fiat::contract_tile_inner_constant_id,
+        .value = cooperative_tile->inner,
+      };
+      ++specialization_count;
+    }
+
     const auto specialization =
       std::span<const specialization_constant> {specialization_entries}.first(
         specialization_count);

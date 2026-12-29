@@ -118,6 +118,82 @@ submit_and_wait(Context& context, Record&& record)
     });
 }
 
+struct cooperative_matrix_tile
+{
+  std::uint32_t rows {};
+  std::uint32_t columns {};
+  std::uint32_t inner {};
+};
+
+[[nodiscard]]
+constexpr
+auto
+cooperative_matrix_tile_score(const cooperative_matrix_tile& tile) noexcept
+  -> std::uint64_t
+{ return std::uint64_t {tile.rows} * tile.columns * tile.inner; }
+
+[[nodiscard]]
+inline
+auto
+choose_cooperative_matrix_tile(const compute_capabilities& capabilities)
+  -> std::optional<cooperative_matrix_tile>
+{
+  if (
+    !capabilities.cooperative_matrix ||
+    !capabilities.shader_float16 ||
+    !capabilities.storage_buffer_16_bit_access ||
+    !capabilities.compute_full_subgroups ||
+    capabilities.subgroup_size == 0U ||
+    capabilities.minimum_subgroup_size != capabilities.maximum_subgroup_size)
+  {
+    return std::nullopt;
+  }
+
+  std::optional<cooperative_matrix_tile> chosen {};
+  for (const auto& property : capabilities.cooperative_matrix_properties)
+  {
+    if (
+      property.AType != vk::ComponentTypeKHR::eFloat16 ||
+      property.BType != vk::ComponentTypeKHR::eFloat16 ||
+      property.CType != vk::ComponentTypeKHR::eFloat32 ||
+      property.ResultType != vk::ComponentTypeKHR::eFloat32 ||
+      property.scope != vk::ScopeKHR::eSubgroup ||
+      property.saturatingAccumulation == vk::True ||
+      property.MSize == 0U ||
+      property.NSize == 0U ||
+      property.KSize == 0U)
+    {
+      continue;
+    }
+
+    const cooperative_matrix_tile candidate {
+      .rows    = property.MSize,
+      .columns = property.NSize,
+      .inner   = property.KSize,
+    };
+    const bool preferred =
+      candidate.rows == 16U &&
+      candidate.columns == 16U &&
+      candidate.inner == 16U;
+    if (!chosen)
+    {
+      chosen = candidate;
+      continue;
+    }
+    const bool chosen_preferred =
+      chosen->rows == 16U && chosen->columns == 16U && chosen->inner == 16U;
+    if (chosen_preferred) { continue; }
+    if (
+      preferred ||
+      cooperative_matrix_tile_score(candidate) >
+        cooperative_matrix_tile_score(*chosen))
+    {
+      chosen = candidate;
+    }
+  }
+  return chosen;
+}
+
 template<class Stage>
 constexpr
 auto
@@ -347,18 +423,36 @@ record_kernel(
         make_app_error(app_error_code::invalid_data_size),
       };
     }
+
     words[ word_at(layout.count_offset()) ] = grid_width;
     words[ word_at(layout.first_offset()) ] = grid_height;
     auto kernel = context.template kernel<Element, Stage>();
     if (!kernel) { return std::unexpected {kernel.error()}; }
-    constexpr std::uint32_t tile_x =
-      Stage::skeleton == fiat::skeleton_kind::contract
-        ? fiat::contract_output_tile
-        : Stage::schedule.group_size;
-    constexpr std::uint32_t tile_y =
-      Stage::skeleton == fiat::skeleton_kind::contract
-        ? fiat::contract_output_tile
-        : Stage::schedule.group_size_y;
+
+    std::uint32_t tile_x {Stage::schedule.group_size};
+    std::uint32_t tile_y {Stage::schedule.group_size_y};
+    if constexpr (Stage::skeleton == fiat::skeleton_kind::contract)
+    {
+      if constexpr (std::same_as<Element, fiat::float16>)
+      {
+        const auto tile = choose_cooperative_matrix_tile(
+          context.device().selected_capabilities().compute);
+        if (!tile)
+        {
+          return std::unexpected {
+            make_app_error(app_error_code::feature_not_supported),
+          };
+        }
+
+        tile_x = tile->columns;
+        tile_y = tile->rows;
+      }
+      else
+      {
+        tile_x = fiat::contract_output_tile;
+        tile_y = fiat::contract_output_tile;
+      }
+    }
     const std::uint32_t groups_x = divide_rounding_up(grid_width, tile_x);
     const std::uint32_t groups_y = divide_rounding_up(grid_height, tile_y);
     if (
