@@ -765,19 +765,20 @@ public:
     std::optional<cooperative_matrix_tile> cooperative_tile {};
     if constexpr (requires { Stage::skeleton; } && fiat::scalar<Element>)
     {
-      if constexpr (
-        Stage::skeleton == fiat::skeleton_kind::contract &&
-        std::same_as<Element, fiat::float16>)
+      if constexpr (Stage::skeleton == fiat::skeleton_kind::contract)
       {
-        cooperative_tile = choose_cooperative_matrix_tile(capabilities());
-        if (!cooperative_tile)
+        if constexpr (std::same_as<typename Stage::input_type, fiat::float16>)
         {
-          return std::unexpected {
-            make_app_error(app_error_code::feature_not_supported),
-          };
-        }
+          cooperative_tile = choose_cooperative_matrix_tile(capabilities());
+          if (!cooperative_tile)
+          {
+            return std::unexpected {
+              make_app_error(app_error_code::feature_not_supported),
+            };
+          }
 
-        group_size = capabilities().subgroup_size;
+          group_size = capabilities().subgroup_size;
+        }
       }
     }
 

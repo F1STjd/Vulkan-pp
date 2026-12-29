@@ -433,7 +433,7 @@ record_kernel(
     std::uint32_t tile_y {Stage::schedule.group_size_y};
     if constexpr (Stage::skeleton == fiat::skeleton_kind::contract)
     {
-      if constexpr (std::same_as<Element, fiat::float16>)
+      if constexpr (std::same_as<typename Stage::input_type, fiat::float16>)
       {
         const auto tile = choose_cooperative_matrix_tile(
           context.device().selected_capabilities().compute);
