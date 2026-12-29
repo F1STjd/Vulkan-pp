@@ -351,11 +351,16 @@ record_kernel(
     words[ word_at(layout.first_offset()) ] = grid_height;
     auto kernel = context.template kernel<Element, Stage>();
     if (!kernel) { return std::unexpected {kernel.error()}; }
-    constexpr std::uint32_t group_size_x = Stage::schedule.group_size;
-    constexpr std::uint32_t group_size_y = Stage::schedule.group_size_y;
-    const std::uint32_t groups_x = divide_rounding_up(grid_width, group_size_x);
-    const std::uint32_t groups_y =
-      divide_rounding_up(grid_height, group_size_y);
+    constexpr std::uint32_t tile_x =
+      Stage::skeleton == fiat::skeleton_kind::contract
+        ? fiat::contract_output_tile
+        : Stage::schedule.group_size;
+    constexpr std::uint32_t tile_y =
+      Stage::skeleton == fiat::skeleton_kind::contract
+        ? fiat::contract_output_tile
+        : Stage::schedule.group_size_y;
+    const std::uint32_t groups_x = divide_rounding_up(grid_width, tile_x);
+    const std::uint32_t groups_y = divide_rounding_up(grid_height, tile_y);
     if (
       groups_x > context.max_group_count() ||
       groups_y > grid_2d_group_count_y_limit)
