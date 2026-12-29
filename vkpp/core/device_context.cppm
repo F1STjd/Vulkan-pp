@@ -43,6 +43,8 @@ export struct feature_tag
   struct float_atomics {};
   struct workgroup_memory_explicit_layout {};
   struct float64 {};
+  struct float16 {};
+  struct storage_buffer_16_bit_access {};
 };
 
 export template<typename Tag>
@@ -242,6 +244,19 @@ template<>
 struct feature_traits<feature_tag::float64>
 {
   static constexpr auto member = &device_feature_requests::float64;
+};
+
+template<>
+struct feature_traits<feature_tag::float16>
+{
+  static constexpr auto member = &device_feature_requests::float16;
+};
+
+template<>
+struct feature_traits<feature_tag::storage_buffer_16_bit_access>
+{
+  static constexpr auto member =
+    &device_feature_requests::storage_buffer_16_bit_access;
 };
 
 export [[nodiscard]]
@@ -626,6 +641,7 @@ public:
 private:
   using device_feature_chain = vk::StructureChain<
     vk::PhysicalDeviceFeatures2,
+    vk::PhysicalDeviceVulkan11Features,
     vk::PhysicalDeviceVulkan12Features,
     vk::PhysicalDeviceVulkan13Features,
     vk::PhysicalDeviceExtendedDynamicStateFeaturesEXT,
@@ -660,7 +676,11 @@ private:
     core.shaderInt64       = vk::Bool32 {device_address};
     core.shaderFloat64     = vk::Bool32 {enabled.float64};
 
+    chain.get<vk::PhysicalDeviceVulkan11Features>().storageBuffer16BitAccess =
+      vk::Bool32 {enabled.storage_buffer_16_bit_access};
+
     auto& v12              = chain.get<vk::PhysicalDeviceVulkan12Features>();
+    v12.shaderFloat16      = vk::Bool32 {enabled.float16};
     v12.timelineSemaphore  = vk::Bool32 {enabled.timeline_semaphore};
     v12.hostQueryReset     = vk::Bool32 {enabled.host_query_reset};
     v12.descriptorIndexing = vk::Bool32 {enabled.descriptor_indexing};
@@ -873,9 +893,12 @@ private:
 
     const auto features = physical_device.getFeatures2<
       vk::PhysicalDeviceFeatures2,
+      vk::PhysicalDeviceVulkan11Features,
       vk::PhysicalDeviceVulkan12Features,
       vk::PhysicalDeviceVulkan13Features
     >();
+    const auto& vulkan11_features =
+      features.get<vk::PhysicalDeviceVulkan11Features>();
     const auto& vulkan12_features =
       features.get<vk::PhysicalDeviceVulkan12Features>();
     const auto& vulkan13_features =
@@ -960,6 +983,9 @@ private:
         float_minimum_maximum.shaderSharedFloat32AtomicMinMax == vk::True,
       .shader_int64   = core_features.shaderInt64 == vk::True,
       .shader_float64 = core_features.shaderFloat64 == vk::True,
+      .shader_float16 = vulkan12_features.shaderFloat16 == vk::True,
+      .storage_buffer_16_bit_access =
+        vulkan11_features.storageBuffer16BitAccess == vk::True,
       .workgroup_memory_explicit_layout =
         explicit_layout.workgroupMemoryExplicitLayout == vk::True,
       .maximum_shared_memory_size  = limits.maxComputeSharedMemorySize,
@@ -1041,6 +1067,10 @@ private:
       support.shader_int64 &&
       (enabled.buffer_device_address || enabled.descriptor_heap);
     support.shader_float64 = support.shader_float64 && enabled.float64;
+    support.shader_float16 = support.shader_float16 && enabled.float16;
+    support.storage_buffer_16_bit_access =
+      support.storage_buffer_16_bit_access &&
+      enabled.storage_buffer_16_bit_access;
     return support;
   }
 
@@ -1162,6 +1192,10 @@ private:
     if (
       missing(features.subgroup_size_control, compute.subgroup_size_control) ||
       missing(features.float64, compute.shader_float64) ||
+      missing(features.float16, compute.shader_float16) ||
+      missing(
+        features.storage_buffer_16_bit_access,
+        compute.storage_buffer_16_bit_access) ||
       missing(
         features.subgroup_extended_types, compute.subgroup_extended_types) ||
       missing(
@@ -1557,6 +1591,12 @@ private:
       "workgroup_memory_explicit_layout");
     enabled.float64 =
       apply(profile.features.float64, compute.shader_float64, "float64");
+    enabled.float16 =
+      apply(profile.features.float16, compute.shader_float16, "float16");
+    enabled.storage_buffer_16_bit_access = apply(
+      profile.features.storage_buffer_16_bit_access,
+      compute.storage_buffer_16_bit_access,
+      "storage_buffer_16_bit_access");
 
     enabled.descriptor_heap =
       profile.descriptor == descriptor_binding_request::heap;

@@ -1247,6 +1247,8 @@ private:
           .float_atomics                    = capability_requirement::preferred,
           .workgroup_memory_explicit_layout = capability_requirement::preferred,
           .float64                          = capability_requirement::preferred,
+          .float16                          = capability_requirement::preferred,
+          .storage_buffer_16_bit_access     = capability_requirement::preferred,
         },
       .scan_method = scan_method_preference::chained_scan,
     },
