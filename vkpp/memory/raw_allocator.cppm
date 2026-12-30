@@ -44,6 +44,12 @@ export struct raw_buffer_handle
   invalidate_mapped(vk::DeviceSize, vk::DeviceSize) const
     -> std::expected<void, error_t>
   { return {}; }
+
+  [[nodiscard]]
+  auto
+  flush_mapped(vk::DeviceSize, vk::DeviceSize) const
+    -> std::expected<void, error_t>
+  { return {}; }
 };
 
 export class raw_policy
@@ -108,10 +114,19 @@ public:
           requirements.memoryTypeBits, to_properties(intent));
       })
       .and_then([ & ](std::uint32_t memory_type) {
-        const vk::MemoryAllocateInfo allocate_info {
+        vk::MemoryAllocateInfo allocate_info {
           .allocationSize  = memory_size,
           .memoryTypeIndex = memory_type,
         };
+        vk::MemoryAllocateFlagsInfo flags_info {
+          .flags = vk::MemoryAllocateFlagBits::eDeviceAddress,
+        };
+        if (
+          static_cast<bool>(
+            buffer_info.usage & vk::BufferUsageFlagBits::eShaderDeviceAddress))
+        {
+          allocate_info.pNext = &flags_info;
+        }
         return map_vk_error(
           device_->allocateMemory(allocate_info), std::nullopt);
       })

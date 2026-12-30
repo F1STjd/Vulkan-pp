@@ -8,6 +8,7 @@ import vkpp.diagnostics;
 import vkpp.capabilities;
 import vkpp.descriptor.indexing;
 import vkpp.descriptor.spirv_binding_check;
+import vkpp.integer;
 export import vkpp.cstring_view;
 
 namespace vkpp
@@ -122,7 +123,7 @@ make_compute_pipeline(
 
   const auto specialization_map = specialization_entries(shader.specialization);
   const vk::SpecializationInfo specialization_info {
-    .mapEntryCount = static_cast<std::uint32_t>(specialization_map.size()),
+    .mapEntryCount = vulkan_count(specialization_map),
     .pMapEntries   = specialization_map.data(),
     .dataSize      = shader.specialization.size_bytes(),
     .pData         = shader.specialization.data(),
@@ -143,9 +144,8 @@ make_compute_pipeline(
           .size       = runtime_args.push_constant_size,
         };
         const vk::PipelineLayoutCreateInfo layout_info {
-          .setLayoutCount =
-            static_cast<std::uint32_t>(runtime_args.set_layouts.size()),
-          .pSetLayouts = runtime_args.set_layouts.data(),
+          .setLayoutCount = vulkan_count(runtime_args.set_layouts),
+          .pSetLayouts    = runtime_args.set_layouts.data(),
           .pushConstantRangeCount =
             runtime_args.push_constant_size > 0U ? 1U : 0U,
           .pPushConstantRanges = &push_range,

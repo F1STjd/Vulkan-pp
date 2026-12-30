@@ -25,6 +25,40 @@ class pending_upload
 public:
   pending_upload() = default;
 
+  pending_upload(const pending_upload&) = delete;
+
+  auto
+  operator =(const pending_upload&) -> pending_upload& = delete;
+
+  pending_upload(pending_upload&& other) noexcept
+  : staging_ {std::move(other.staging_)},
+    pool_ {std::exchange(other.pool_, std::nullopt)},
+    allocation_ {std::move(other.allocation_)},
+    copy_done_ {std::move(other.copy_done_)},
+    value_ {std::move(other.value_)},
+    submissions_ {std::move(other.submissions_)},
+    submission_count_ {std::exchange(other.submission_count_, 0U)}
+  {}
+
+  auto
+  operator =(pending_upload&& other) noexcept -> pending_upload&
+  {
+    if (this != &other)
+    {
+      release();
+      staging_          = std::move(other.staging_);
+      pool_             = std::exchange(other.pool_, std::nullopt);
+      allocation_       = std::move(other.allocation_);
+      copy_done_        = std::move(other.copy_done_);
+      value_            = std::move(other.value_);
+      submissions_      = std::move(other.submissions_);
+      submission_count_ = std::exchange(other.submission_count_, 0U);
+    }
+    return *this;
+  }
+
+  ~pending_upload() { release(); }
+
   pending_upload(
     staging_buffer&&      staging,
     vk::raii::Semaphore&& copy_done,
@@ -99,13 +133,27 @@ public:
   }
 
 private:
+  void
+  release() noexcept
+  {
+    for (std::uint32_t index : std::views::indices(submission_count_))
+    {
+      auto _ = submissions_[ index ].wait();
+    }
+    if (pool_.has_value())
+    {
+      pool_->free(allocation_);
+      pool_ = std::nullopt;
+    }
+  }
+
   staging_buffer             staging_ {};
   std::optional<stage_pool&> pool_ {};
   stage_allocation           allocation_ {};
   vk::raii::Semaphore        copy_done_ {nullptr};
+  Resource                   value_ {};
   std::array<submission, 2>  submissions_ {};
   std::uint32_t              submission_count_ {0U};
-  Resource                   value_ {};
 };
 
 export struct buffer_upload_create_info
@@ -305,7 +353,7 @@ auto
 submit_buffer_upload(
   const buffer_upload_create_info_for<Kind>& kinded,
   stage_pool&                                pool,
-  stage_allocation&&                         allocation,
+  stage_allocation&                          allocation,
   buffer_resource<Kind>&&                    device_local)
   -> std::expected<pending_upload<buffer_resource<Kind>>, error_t>
 {
@@ -397,21 +445,38 @@ upload_device_local_buffer(
         [ & ](stage_allocation&& allocation)
           -> std::expected<pending_upload<buffer_resource<Kind>>, error_t> {
           std::memcpy(allocation.mapped, create_info.bytes.data(), byte_size);
-          return buffer_resource<Kind>::create(
+          if (
+            auto flushed =
+              create_info.stage_pool->flush(allocation.offset, byte_size);
+            !flushed)
+          {
+            create_info.stage_pool->free(allocation);
+            return std::unexpected {std::move(flushed).error()};
+          }
+
+          auto created = buffer_resource<Kind>::create(
             create_info.device.allocator(),
             byte_size,
             create_info.options,
-            create_info.device.selected_capabilities().descriptor)
-            .and_then(
-              [ &, allocation = std::move(allocation) ](
-                buffer_resource<Kind>&& device_local) mutable
-                -> std::expected<pending_upload<buffer_resource<Kind>>, error_t> {
-                return submit_buffer_upload(
-                  create_info,
-                  *create_info.stage_pool,
-                  std::move(allocation),
-                  std::move(device_local));
-              });
+            create_info.device.selected_capabilities().descriptor);
+          if (!created)
+          {
+            create_info.stage_pool->free(allocation);
+            return std::unexpected {std::move(created).error()};
+          }
+
+          auto submitted = submit_buffer_upload(
+            create_info,
+            *create_info.stage_pool,
+            allocation,
+            std::move(*created));
+          if (!submitted)
+          {
+            create_info.stage_pool->free(allocation);
+            return std::unexpected {std::move(submitted).error()};
+          }
+
+          return submitted;
         })
       .and_then(
         [](pending_upload<buffer_resource<Kind>>&& pending)
@@ -432,6 +497,10 @@ upload_device_local_buffer(
         }
 
         std::memcpy(staging.mapped(), create_info.bytes.data(), byte_size);
+        if (auto flushed = staging.flush_mapped(0UZ, byte_size); !flushed)
+        {
+          return std::unexpected {std::move(flushed).error()};
+        }
         return buffer_resource<Kind>::create(
           create_info.device.allocator(),
           byte_size,

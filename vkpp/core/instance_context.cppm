@@ -9,6 +9,7 @@ import std;
 
 import vkpp.error;
 import vkpp.diagnostics;
+import vkpp.integer;
 
 namespace vkpp
 {
@@ -94,10 +95,10 @@ public:
       .and_then([ & ] { return check_extensions(); })
       .and_then([ & ] {
         const vk::InstanceCreateInfo create_info {
-          .pApplicationInfo    = &info.app_info,
-          .enabledLayerCount   = static_cast<std::uint32_t>(info.layers.size()),
-          .ppEnabledLayerNames = info.layers.data(),
-          .enabledExtensionCount = static_cast<std::uint32_t>(extensions.size()),
+          .pApplicationInfo        = &info.app_info,
+          .enabledLayerCount       = vulkan_count(info.layers),
+          .ppEnabledLayerNames     = info.layers.data(),
+          .enabledExtensionCount   = vulkan_count(extensions),
           .ppEnabledExtensionNames = extensions.data(),
         };
         return map_vk_error(

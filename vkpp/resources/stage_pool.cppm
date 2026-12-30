@@ -93,6 +93,12 @@ public:
 
   [[nodiscard]]
   auto
+  flush(vk::DeviceSize offset, vk::DeviceSize size) const
+    -> std::expected<void, error_t>
+  { return buffer_.flush_mapped(offset, size); }
+
+  [[nodiscard]]
+  auto
   buffer() const -> vk::Buffer
   { return buffer_.buffer(); }
 

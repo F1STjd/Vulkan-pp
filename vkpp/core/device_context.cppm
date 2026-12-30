@@ -4,6 +4,7 @@ import std;
 import vulkan;
 
 import vkpp.instance;
+import vkpp.integer;
 import vkpp.memory.vma;
 import vkpp.error;
 import vkpp.capabilities;
@@ -519,11 +520,10 @@ public:
                 .limits.minUniformBufferOffsetAlignment;
 
             const vk::DeviceCreateInfo device_create_info {
-              .pNext                = p_next,
-              .queueCreateInfoCount = queue_create_info_count,
-              .pQueueCreateInfos    = queue_create_infos.data(),
-              .enabledExtensionCount =
-                static_cast<std::uint32_t>(extensions.size()),
+              .pNext                   = p_next,
+              .queueCreateInfoCount    = queue_create_info_count,
+              .pQueueCreateInfos       = queue_create_infos.data(),
+              .enabledExtensionCount   = vulkan_count(extensions),
               .ppEnabledExtensionNames = extensions.data(),
             };
 

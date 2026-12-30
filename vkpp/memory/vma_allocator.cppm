@@ -147,6 +147,25 @@ public:
     return {};
   }
 
+  [[nodiscard]]
+  auto
+  flush_mapped(vk::DeviceSize offset, vk::DeviceSize size) const
+    -> std::expected<void, error_t>
+  {
+    if (allocation_ == nullptr)
+    {
+      return std::unexpected {make_app_error(app_error_code::invalid_state)};
+    }
+    if (
+      const auto result =
+        vmaFlushAllocation(allocator_, allocation_, offset, size);
+      result != VK_SUCCESS)
+    {
+      return std::unexpected {make_vma_error(result)};
+    }
+    return {};
+  }
+
 private:
   auto
   destroy() noexcept -> void

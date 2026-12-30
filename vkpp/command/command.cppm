@@ -43,7 +43,17 @@ public:
   submission(submission&&) noexcept = default;
 
   auto
-  operator =(submission&&) noexcept -> submission& = default;
+  operator =(submission&& other) noexcept -> submission&
+  {
+    if (this != &other)
+    {
+      if (device_.has_value() && fence_ != nullptr) { auto _ = wait(); }
+      device_         = std::move(other.device_);
+      fence_          = std::move(other.fence_);
+      command_buffer_ = std::move(other.command_buffer_);
+    }
+    return *this;
+  }
 
   ~submission()
   {

@@ -7,6 +7,7 @@ import vulkan;
 
 import vkpp.error;
 import vkpp.diagnostics;
+import vkpp.integer;
 
 namespace vkpp
 {
@@ -90,7 +91,7 @@ public:
       };
     }
     const vk::PipelineBinaryKeysAndDataKHR keys_and_data {
-      .binaryCount         = static_cast<std::uint32_t>(blobs.size()),
+      .binaryCount         = vulkan_count(blobs),
       .pPipelineBinaryKeys = keys.data(),
       .pPipelineBinaryData = data_infos.data(),
     };
@@ -137,7 +138,7 @@ public:
   info() const -> vk::PipelineBinaryInfoKHR
   {
     return vk::PipelineBinaryInfoKHR {
-      .binaryCount       = static_cast<std::uint32_t>(handles_.size()),
+      .binaryCount       = vulkan_count(handles_),
       .pPipelineBinaries = handles_.data(),
     };
   }

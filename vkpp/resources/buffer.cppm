@@ -10,6 +10,7 @@ import vkpp.device;
 import vkpp.command;
 import vkpp.barrier;
 import vkpp.capabilities;
+import vkpp.integer;
 
 namespace vkpp
 {
@@ -361,6 +362,12 @@ public:
 
   [[nodiscard]]
   auto
+  flush_mapped(vk::DeviceSize offset, vk::DeviceSize size) const
+    -> std::expected<void, error_t>
+  { return handle_.flush_mapped(offset, size); }
+
+  [[nodiscard]]
+  auto
   usage() const -> vk::BufferUsageFlags
   { return usage_; }
 
@@ -489,9 +496,8 @@ private:
       .usage = usage,
       .sharingMode =
         concurrent ? vk::SharingMode::eConcurrent : vk::SharingMode::eExclusive,
-      .queueFamilyIndexCount =
-        concurrent ? static_cast<std::uint32_t>(sharing_families.size()) : 0U,
-      .pQueueFamilyIndices = sharing_families.data(),
+      .queueFamilyIndexCount = concurrent ? vulkan_count(sharing_families) : 0U,
+      .pQueueFamilyIndices   = sharing_families.data(),
     };
     return allocator.create_buffer(buffer_info, intent)
       .transform(
@@ -557,11 +563,21 @@ public:
       });
   }
 
-  void
+  [[nodiscard]]
+  auto
   write(const void* data, std::size_t bytes, std::size_t offset = 0UZ)
+    -> std::expected<void, error_t>
   {
+    if (
+      offset > resource_.size() ||
+      bytes > resource_.size() - offset ||
+      resource_.mapped() == nullptr)
+    {
+      return std::unexpected {make_app_error(app_error_code::out_of_range)};
+    }
     std::memcpy(
       static_cast<std::byte*>(resource_.mapped()) + offset, data, bytes);
+    return resource_.flush_mapped(offset, bytes);
   }
 
   [[nodiscard]]
@@ -702,9 +718,8 @@ public:
       .usage = usage,
       .sharingMode =
         concurrent ? vk::SharingMode::eConcurrent : vk::SharingMode::eExclusive,
-      .queueFamilyIndexCount =
-        concurrent ? static_cast<std::uint32_t>(sharing_families.size()) : 0U,
-      .pQueueFamilyIndices = sharing_families.data(),
+      .queueFamilyIndexCount = concurrent ? vulkan_count(sharing_families) : 0U,
+      .pQueueFamilyIndices   = sharing_families.data(),
     };
     return allocator.create_buffer(buffer_info, intent)
       .transform(
