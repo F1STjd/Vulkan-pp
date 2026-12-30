@@ -133,7 +133,7 @@ private:
 
 template<class Stage>
 using region_addresses =
-  std::array<vk::DeviceSize, fiat::workspace_port_count<Stage>>;
+  std::array<vk::DeviceAddress, fiat::workspace_port_count<Stage>>;
 
 template<class Stage>
 [[nodiscard]]

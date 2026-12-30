@@ -323,6 +323,14 @@ public:
     {
       return discard("entry_count");
     }
+
+    const auto minimum_entry_bytes =
+      4ULL + vk::MaxPipelineBinaryKeySizeKHR + 4ULL;
+    if (entry_count > remaining / minimum_entry_bytes)
+    {
+      return discard("entry_count overflow");
+    }
+
     pipeline_binary_store store {expected_global_key};
     store.entries_.resize(entry_count);
     for (auto& entry : store.entries_)
@@ -376,6 +384,14 @@ public:
     {
       return discard("blob_count");
     }
+
+    const auto minimum_blob_bytes =
+      4ULL + vk::MaxPipelineBinaryKeySizeKHR + 8ULL;
+    if (blob_count > remaining / minimum_blob_bytes)
+    {
+      return discard("blob_count overflow");
+    }
+
     store.blobs_.resize(blob_count);
     for (auto& blob : store.blobs_)
     {

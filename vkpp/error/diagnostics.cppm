@@ -69,12 +69,18 @@ public:
   [[nodiscard]]
   auto
   size() const -> std::size_t
-  { return count_; }
+  {
+    const std::scoped_lock lock {mutex_};
+    return count_;
+  }
 
   [[nodiscard]]
   auto
   dropped() const -> std::size_t
-  { return dropped_; }
+  {
+    const std::scoped_lock lock {mutex_};
+    return dropped_;
+  }
 
   template<class... Args>
   void
@@ -152,7 +158,7 @@ private:
   std::size_t                  count_ {};
   std::size_t                  head_ {};
   std::size_t                  dropped_ {};
-  std::mutex                   mutex_ {};
+  mutable std::mutex           mutex_ {};
 };
 
 export

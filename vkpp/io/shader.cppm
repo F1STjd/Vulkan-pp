@@ -21,8 +21,14 @@ load_shader_file(const std::filesystem::path& filename)
     return std::unexpected {make_app_error(app_error_code::file_open)};
   }
 
-  const auto byte_count = static_cast<std::size_t>(input_file.tellg());
-  if (byte_count == 0UZ || byte_count % sizeof(std::uint32_t) != 0UZ)
+  const auto file_size = input_file.tellg();
+  if (file_size <= 0)
+  {
+    return std::unexpected {make_app_error(app_error_code::invalid_data_size)};
+  }
+
+  const auto byte_count = static_cast<std::size_t>(file_size);
+  if (byte_count % sizeof(std::uint32_t) != 0UZ)
   {
     return std::unexpected {make_app_error(app_error_code::invalid_data_size)};
   }
@@ -36,6 +42,7 @@ load_shader_file(const std::filesystem::path& filename)
   {
     return std::unexpected {make_app_error(app_error_code::file_read)};
   }
+
   return words;
 }
 

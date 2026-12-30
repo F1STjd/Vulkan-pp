@@ -221,7 +221,7 @@ save_pipeline_cache_file(
     const auto payload_hash = store_u64_le(fnv1a_64(bytes));
     output.write(
       pipeline_cache_file_magic.data(),
-      static_cast<std::streamsize>(bytes.size()));
+      static_cast<std::streamsize>(pipeline_cache_file_magic.size()));
     output.write(
       reinterpret_cast<const char*>(payload_size.data()),
       std::ssize(payload_size));

@@ -4,6 +4,7 @@ import std;
 import vulkan;
 
 import vkpp.error;
+import vkpp.integer;
 
 namespace vkpp
 {
@@ -80,11 +81,9 @@ record_barriers(
   vk::raii::CommandBuffer&        command_buffer,
   std::span<const buffer_barrier> barriers)
 {
-  std::vector<vk::BufferMemoryBarrier2> native_barriers;
-  native_barriers.reserve(barriers.size());
   for (const buffer_barrier& barrier : barriers)
   {
-    native_barriers.push_back({
+    const vk::BufferMemoryBarrier2 native_barrier {
       .srcStageMask        = barrier.src_stage,
       .srcAccessMask       = barrier.src_access,
       .dstStageMask        = barrier.dst_stage,
@@ -94,14 +93,13 @@ record_barriers(
       .buffer              = barrier.buffer,
       .offset              = barrier.offset,
       .size                = barrier.size,
-    });
+    };
+    const vk::DependencyInfo dependency_info {
+      .bufferMemoryBarrierCount = 1U,
+      .pBufferMemoryBarriers    = &native_barrier,
+    };
+    command_buffer.pipelineBarrier2(dependency_info);
   }
-  const vk::DependencyInfo dependency_info {
-    .bufferMemoryBarrierCount =
-      static_cast<std::uint32_t>(native_barriers.size()),
-    .pBufferMemoryBarriers = native_barriers.data(),
-  };
-  command_buffer.pipelineBarrier2(dependency_info);
 }
 
 export [[nodiscard]]
