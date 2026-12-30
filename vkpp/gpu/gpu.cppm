@@ -2612,6 +2612,20 @@ record(
   device_array<result_port_element<Element, Stage>>& result)
   -> std::expected<void, error_t>
 {
+  const std::array    sizes {computation.source().size(), result.size()};
+  const std::uint32_t count = sizes.front();
+  if (
+    !std::ranges::equal(
+      sizes,
+      stage_ports<Element, Stage>::sizes,
+      [ & ](std::uint32_t size, std::uint32_t required) -> bool {
+        return size == (required == 0U ? count : required);
+      }))
+  {
+    return std::unexpected {make_app_error(app_error_code::invalid_data_size)};
+  }
+
+  record_barrier(command_buffer, compute_to_transfer_write);
   command_buffer.fillBuffer(
     result.buffer().buffer(), 0UZ, result.size_bytes(), 0U);
   record_barrier(command_buffer, transfer_write_to_compute);
