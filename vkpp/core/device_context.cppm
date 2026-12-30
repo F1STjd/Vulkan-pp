@@ -15,251 +15,6 @@ namespace vkpp
 
 using namespace std::string_view_literals;
 
-export struct feature_tag
-{
-  struct sampler_anisotropy {};
-  struct sample_rate_shading {};
-  struct dynamic_rendering {};
-  struct synchronization2 {};
-  struct extended_dynamic_state {};
-  struct timeline_semaphore {};
-  struct host_query_reset {};
-  struct descriptor_indexing {};
-  struct buffer_device_address {};
-  struct graphics_pipeline_library {};
-  struct shader_object {};
-  struct descriptor_heap {};
-  struct pipeline_binary {};
-  struct maintenance4 {};
-  struct vulkan_memory_model {};
-  struct zero_initialize_workgroup_memory {};
-  struct subgroup_size_control {};
-  struct subgroup_extended_types {};
-  struct subgroup_uniform_control_flow {};
-  struct maximal_reconvergence {};
-  struct subgroup_partitioned {};
-  struct cooperative_matrix {};
-  struct integer_dot_product {};
-  struct int64_atomics {};
-  struct float_atomics {};
-  struct workgroup_memory_explicit_layout {};
-  struct float64 {};
-  struct float16 {};
-  struct storage_buffer_16_bit_access {};
-};
-
-export template<typename Tag>
-struct feature_traits;
-
-template<>
-struct feature_traits<feature_tag::sampler_anisotropy>
-{
-  static constexpr auto member = &device_feature_requests::sampler_anisotropy;
-};
-
-template<>
-struct feature_traits<feature_tag::sample_rate_shading>
-{
-  static constexpr auto member = &device_feature_requests::sample_rate_shading;
-};
-
-template<>
-struct feature_traits<feature_tag::dynamic_rendering>
-{
-  static constexpr auto member = &device_feature_requests::dynamic_rendering;
-};
-
-template<>
-struct feature_traits<feature_tag::synchronization2>
-{
-  static constexpr auto member = &device_feature_requests::synchronization2;
-};
-
-template<>
-struct feature_traits<feature_tag::extended_dynamic_state>
-{
-  static constexpr auto member =
-    &device_feature_requests::extended_dynamic_state;
-};
-
-template<>
-struct feature_traits<feature_tag::timeline_semaphore>
-{
-  static constexpr auto member = &device_feature_requests::timeline_semaphore;
-};
-
-template<>
-struct feature_traits<feature_tag::host_query_reset>
-{
-  static constexpr auto member = &device_feature_requests::host_query_reset;
-};
-
-template<>
-struct feature_traits<feature_tag::descriptor_indexing>
-{
-  static constexpr auto member = &device_feature_requests::descriptor_indexing;
-};
-
-template<>
-struct feature_traits<feature_tag::buffer_device_address>
-{
-  static constexpr auto member =
-    &device_feature_requests::buffer_device_address;
-};
-
-template<>
-struct feature_traits<feature_tag::graphics_pipeline_library>
-{
-  static constexpr auto member =
-    &device_feature_requests::graphics_pipeline_library;
-};
-
-template<>
-struct feature_traits<feature_tag::shader_object>
-{
-  static constexpr auto member = &device_feature_requests::shader_object;
-};
-
-template<>
-struct feature_traits<feature_tag::descriptor_heap>
-{
-  static constexpr std::array extensions {
-    vk::EXTDescriptorIndexingExtensionName,
-  };
-  static constexpr auto prerequisite_member =
-    &device_feature_requests::buffer_device_address;
-};
-
-template<>
-struct feature_traits<feature_tag::pipeline_binary>
-{
-  static constexpr std::array extensions {
-    vk::KHRPipelineBinaryExtensionName,
-  };
-};
-
-template<>
-struct feature_traits<feature_tag::maintenance4>
-{
-  static constexpr auto member = &device_feature_requests::maintenance4;
-};
-
-template<>
-struct feature_traits<feature_tag::vulkan_memory_model>
-{
-  static constexpr auto member = &device_feature_requests::vulkan_memory_model;
-};
-
-template<>
-struct feature_traits<feature_tag::zero_initialize_workgroup_memory>
-{
-  static constexpr auto member =
-    &device_feature_requests::zero_initialize_workgroup_memory;
-};
-
-template<>
-struct feature_traits<feature_tag::subgroup_size_control>
-{
-  static constexpr auto member =
-    &device_feature_requests::subgroup_size_control;
-};
-
-template<>
-struct feature_traits<feature_tag::subgroup_extended_types>
-{
-  static constexpr auto member =
-    &device_feature_requests::subgroup_extended_types;
-};
-
-template<>
-struct feature_traits<feature_tag::subgroup_uniform_control_flow>
-{
-  static constexpr auto member =
-    &device_feature_requests::subgroup_uniform_control_flow;
-  static constexpr std::array extensions {
-    vk::KHRShaderSubgroupUniformControlFlowExtensionName,
-  };
-};
-
-template<>
-struct feature_traits<feature_tag::maximal_reconvergence>
-{
-  static constexpr auto member =
-    &device_feature_requests::maximal_reconvergence;
-  static constexpr std::array extensions {
-    vk::KHRShaderMaximalReconvergenceExtensionName,
-  };
-};
-
-template<>
-struct feature_traits<feature_tag::subgroup_partitioned>
-{
-  static constexpr auto member = &device_feature_requests::subgroup_partitioned;
-  static constexpr std::array extensions {
-    vk::EXTShaderSubgroupPartitionedExtensionName,
-  };
-};
-
-template<>
-struct feature_traits<feature_tag::cooperative_matrix>
-{
-  static constexpr auto member = &device_feature_requests::cooperative_matrix;
-  static constexpr std::array extensions {
-    vk::KHRCooperativeMatrixExtensionName,
-  };
-};
-
-template<>
-struct feature_traits<feature_tag::integer_dot_product>
-{
-  static constexpr auto member = &device_feature_requests::integer_dot_product;
-};
-
-template<>
-struct feature_traits<feature_tag::int64_atomics>
-{
-  static constexpr auto member = &device_feature_requests::int64_atomics;
-};
-
-template<>
-struct feature_traits<feature_tag::float_atomics>
-{
-  static constexpr auto       member = &device_feature_requests::float_atomics;
-  static constexpr std::array extensions {
-    vk::EXTShaderAtomicFloatExtensionName,
-    vk::EXTShaderAtomicFloat2ExtensionName,
-  };
-};
-
-template<>
-struct feature_traits<feature_tag::workgroup_memory_explicit_layout>
-{
-  static constexpr auto member =
-    &device_feature_requests::workgroup_memory_explicit_layout;
-  static constexpr std::array extensions {
-    vk::KHRWorkgroupMemoryExplicitLayoutExtensionName,
-  };
-};
-
-template<>
-struct feature_traits<feature_tag::float64>
-{
-  static constexpr auto member = &device_feature_requests::float64;
-};
-
-template<>
-struct feature_traits<feature_tag::float16>
-{
-  static constexpr auto member = &device_feature_requests::float16;
-};
-
-template<>
-struct feature_traits<feature_tag::storage_buffer_16_bit_access>
-{
-  static constexpr auto member =
-    &device_feature_requests::storage_buffer_16_bit_access;
-};
-
 export [[nodiscard]]
 auto
 score_physical_device(
@@ -489,7 +244,7 @@ public:
               requirements.require_present
                 ? *find_graphics_present_qf(
                     output.physical_device_, instance.surface())
-                : *find_graphics_qf(output.physical_device_);
+                : *find_compute_qf(output.physical_device_);
 
             const float                              queue_priority {0.5F};
             std::array<vk::DeviceQueueCreateInfo, 2> queue_create_infos {};
@@ -673,7 +428,7 @@ private:
     auto& core             = chain.get<vk::PhysicalDeviceFeatures2>().features;
     core.samplerAnisotropy = vk::Bool32 {enabled.sampler_anisotropy};
     core.sampleRateShading = vk::Bool32 {enabled.sample_rate_shading};
-    core.shaderInt64       = vk::Bool32 {device_address};
+    core.shaderInt64       = vk::Bool32 {compute.shader_int64};
     core.shaderFloat64     = vk::Bool32 {enabled.float64};
 
     chain.get<vk::PhysicalDeviceVulkan11Features>().storageBuffer16BitAccess =
@@ -941,10 +696,16 @@ private:
     >(physical_device, extensions, vk::KHRMaintenance9ExtensionName);
 
     const auto queue_families = physical_device.getQueueFamilyProperties();
-    const auto it             = std::ranges::find_if(
+    const auto graphics_it    = std::ranges::find_if(
       queue_families, [](const vk::QueueFamilyProperties& qf) {
         return static_cast<bool>(qf.queueFlags & vk::QueueFlagBits::eGraphics);
       });
+    const auto compute_it = std::ranges::find_if(
+      queue_families, [](const vk::QueueFamilyProperties& qf) {
+        return static_cast<bool>(qf.queueFlags & vk::QueueFlagBits::eCompute);
+      });
+    const auto it =
+      graphics_it != queue_families.end() ? graphics_it : compute_it;
     const std::uint32_t timestamp_valid_bits =
       it != queue_families.end() ? it->timestampValidBits : 0U;
 
@@ -1258,6 +1019,27 @@ private:
   [[nodiscard]]
   static
   auto
+  find_compute_qf(const vk::raii::PhysicalDevice& physical_device)
+    -> std::optional<std::uint32_t>
+  {
+    if (const auto graphics = find_graphics_qf(physical_device))
+    {
+      return graphics;
+    }
+    const auto properties = physical_device.getQueueFamilyProperties();
+    for (std::size_t property_index : std::views::indices(properties.size()))
+    {
+      if (properties[ property_index ].queueFlags & vk::QueueFlagBits::eCompute)
+      {
+        return property_index;
+      }
+    }
+    return std::nullopt;
+  }
+
+  [[nodiscard]]
+  static
+  auto
   find_dedicated_transfer_qf(const vk::raii::PhysicalDevice& physical_device)
     -> std::optional<std::uint32_t>
   {
@@ -1376,15 +1158,15 @@ private:
         return false;
       }
     }
-    const auto features = physical.getFeatures2<
+
+    const auto heap_features = physical.getFeatures2<
       vk::PhysicalDeviceFeatures2,
-      vk::PhysicalDeviceVulkan12Features,
-      vk::PhysicalDevicePipelineBinaryFeaturesKHR
+      vk::PhysicalDeviceVulkan12Features
     >();
     if (
-      features.get<vk::PhysicalDeviceVulkan12Features>().bufferDeviceAddress !=
-        vk::True ||
-      features.get<vk::PhysicalDeviceFeatures2>().features.shaderInt64 !=
+      heap_features.get<vk::PhysicalDeviceVulkan12Features>()
+          .bufferDeviceAddress != vk::True ||
+      heap_features.get<vk::PhysicalDeviceFeatures2>().features.shaderInt64 !=
         vk::True)
     {
       if (diagnostics.has_value())
@@ -1398,6 +1180,12 @@ private:
       }
       return false;
     }
+
+    const auto features = physical.getFeatures2<
+      vk::PhysicalDeviceFeatures2,
+      vk::PhysicalDeviceVulkan12Features,
+      vk::PhysicalDevicePipelineBinaryFeaturesKHR
+    >();
 
     if (profile.pipeline == pipeline_persistence_request::pipeline_binary)
     {
@@ -1432,7 +1220,7 @@ private:
       }
     }
 
-    if (!requirements.require_present && !find_graphics_qf(physical).has_value())
+    if (!requirements.require_present && !find_compute_qf(physical).has_value())
     {
       return false;
     }
