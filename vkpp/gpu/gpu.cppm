@@ -274,7 +274,7 @@ transpose_from_soa_bytes(
   std::size_t           leaf_index {};
   static constexpr auto members = std::define_static_array(
     std::meta::nonstatic_data_members_of(
-      ^^Element, std::meta::access_context::current()));
+      ^^Element, std::meta::access_context::unchecked()));
   template for (constexpr auto member : members)
   {
     using leaf_type = [:std::meta::type_of(member):];
@@ -670,7 +670,6 @@ inline constexpr std::optional<fiat::scan_method> scan_request_of<Stage> {
 
 struct cached_kernel
 {
-  std::uint64_t                          fingerprint {};
   std::string_view                       entry {};
   std::span<const std::uint32_t>         words {};
   std::array<std::uint32_t, 7UZ>         specialization {};
@@ -788,8 +787,18 @@ public:
         make_app_error(app_error_code::feature_not_supported),
       };
     }
+    constexpr std::uint32_t group_size_y = [] -> std::uint32_t {
+      if constexpr (requires { Stage::schedule.group_size_y; })
+      {
+        return Stage::schedule.group_size_y;
+      }
+      else
+      {
+        return 1U;
+      }
+    }();
     if (
-      std::uint64_t {group_size} * Stage::schedule.group_size_y >
+      std::uint64_t {group_size} * group_size_y >
       capabilities().maximum_workgroup_invocations)
     {
       return std::unexpected {
@@ -842,8 +851,7 @@ public:
         vk::PipelineShaderStageCreateFlagBits::eRequireFullSubgroups;
     }
 
-    const std::uint64_t fingerprint   = fiat::fingerprint(module_words);
-    const bool          uses_lookback = [ & ] -> bool {
+    const bool uses_lookback = [ & ] -> bool {
       if (resolved_scan == fiat::scan_method::chained_scan) { return true; }
       if constexpr (requires { Stage::skeleton; })
       {
@@ -855,16 +863,6 @@ public:
       uses_lookback
         ? device_.selected_capabilities().chained_scan_spin_limit
         : 0U;
-    constexpr std::uint32_t group_size_y = [] -> std::uint32_t {
-      if constexpr (requires { Stage::schedule.group_size_y; })
-      {
-        return Stage::schedule.group_size_y;
-      }
-      else
-      {
-        return 1U;
-      }
-    }();
     const std::array<std::uint32_t, 7UZ> specialization_values {
       group_size,
       buckets_of<Stage>,
@@ -877,12 +875,12 @@ public:
 
     const auto found = std::ranges::find_if(
       kernels_, [ & ](const cached_kernel& cached) -> bool {
-        return cached.fingerprint == fingerprint &&
+        return cached.words.data() == module_words.data() &&
+               cached.words.size() == module_words.size() &&
                cached.entry == entry &&
                cached.specialization == specialization_values &&
                cached.collective == collective &&
-               cached.scan == scan_request &&
-               std::ranges::equal(cached.words, module_words);
+               cached.scan == scan_request;
       });
     if (found != kernels_.end()) { return std::cref(found->pipeline); }
 
@@ -1006,7 +1004,6 @@ public:
         [ & ](compute_pipeline&& created)
           -> std::reference_wrapper<const compute_pipeline> {
           kernels_.push_back({
-            .fingerprint    = fingerprint,
             .entry          = entry_name,
             .words          = module_words,
             .specialization = specialization_values,
