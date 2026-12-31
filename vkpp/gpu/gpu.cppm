@@ -2274,6 +2274,18 @@ operator |(const sink_pipeline<Element, Stage>& current, Path path)
 }
 
 export
+template<
+  fiat::scalar Element,
+  class Stage,
+  fiat::histogram_dispatch_tag_type Tag
+>
+  requires requires(Stage stage, Tag tag) { stage | tag; }
+[[nodiscard]]
+auto
+operator |(const sink_pipeline<Element, Stage>& current, Tag tag)
+{ return make_sink_pipeline<Element>(current.inputs(), current.stage() | tag); }
+
+export
 template<fiat::scalar Element, class Stage, fiat::collective_path Path>
   requires (
     Stage::kind == fiat::stage_class::scan &&
