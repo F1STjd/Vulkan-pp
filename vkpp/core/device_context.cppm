@@ -408,6 +408,7 @@ private:
     vk::PhysicalDeviceShaderMaximalReconvergenceFeaturesKHR,
     vk::PhysicalDeviceShaderSubgroupPartitionedFeaturesEXT,
     vk::PhysicalDeviceCooperativeMatrixFeaturesKHR,
+    vk::PhysicalDeviceCooperativeMatrixMaintenance1FeaturesEXT,
     vk::PhysicalDeviceShaderAtomicFloatFeaturesEXT,
     vk::PhysicalDeviceShaderAtomicFloat2FeaturesEXT,
     vk::PhysicalDeviceWorkgroupMemoryExplicitLayoutFeaturesKHR,
@@ -499,6 +500,13 @@ private:
     chain.get<vk::PhysicalDeviceCooperativeMatrixFeaturesKHR>()
       .cooperativeMatrix = vk::Bool32 {compute.cooperative_matrix};
 
+    auto& maintenance1 =
+      chain.get<vk::PhysicalDeviceCooperativeMatrixMaintenance1FeaturesEXT>();
+    maintenance1.cooperativeMatrixProperties2 =
+      vk::Bool32 {enabled.cooperative_matrix_per_element_operations};
+    maintenance1.cooperativeMatrixPerElementOperations =
+      vk::Bool32 {enabled.cooperative_matrix_per_element_operations};
+
     auto& float_atomics =
       chain.get<vk::PhysicalDeviceShaderAtomicFloatFeaturesEXT>();
     float_atomics.shaderBufferFloat32AtomicAdd =
@@ -564,6 +572,11 @@ private:
     if (!compute.cooperative_matrix)
     {
       chain.unlink<vk::PhysicalDeviceCooperativeMatrixFeaturesKHR>();
+    }
+    if (!enabled.cooperative_matrix_per_element_operations)
+    {
+      chain
+        .unlink<vk::PhysicalDeviceCooperativeMatrixMaintenance1FeaturesEXT>();
     }
     if (!any_float_atomics(compute))
     {
@@ -679,6 +692,11 @@ private:
     const auto cooperative_matrix = query_extension_feature<
       vk::PhysicalDeviceCooperativeMatrixFeaturesKHR
     >(physical_device, extensions, vk::KHRCooperativeMatrixExtensionName);
+    const auto maintenance1 = query_extension_feature<
+      vk::PhysicalDeviceCooperativeMatrixMaintenance1FeaturesEXT
+    >(physical_device,
+      extensions,
+      vk::EXTCooperativeMatrixMaintenance1ExtensionName);
     const auto float_atomics = query_extension_feature<
       vk::PhysicalDeviceShaderAtomicFloatFeaturesEXT
     >(physical_device, extensions, vk::EXTShaderAtomicFloatExtensionName);
@@ -728,6 +746,9 @@ private:
         maximal_reconvergence.shaderMaximalReconvergence == vk::True,
       .subgroup_partitioned = partitioned.shaderSubgroupPartitioned == vk::True,
       .cooperative_matrix   = cooperative_matrix.cooperativeMatrix == vk::True,
+      .cooperative_matrix_per_element_operations =
+        maintenance1.cooperativeMatrixProperties2 == vk::True &&
+        maintenance1.cooperativeMatrixPerElementOperations == vk::True,
       .integer_dot_product =
         vulkan13_features.shaderIntegerDotProduct == vk::True,
       .buffer_int64_atomics =
@@ -806,6 +827,10 @@ private:
       support.subgroup_partitioned && enabled.subgroup_partitioned;
     support.cooperative_matrix =
       support.cooperative_matrix && enabled.cooperative_matrix;
+    support.cooperative_matrix_per_element_operations =
+      support.cooperative_matrix_per_element_operations &&
+      enabled.cooperative_matrix_per_element_operations &&
+      support.cooperative_matrix;
     support.integer_dot_product =
       support.integer_dot_product && enabled.integer_dot_product;
     if (!enabled.int64_atomics)
@@ -965,6 +990,9 @@ private:
       missing(features.maximal_reconvergence, compute.maximal_reconvergence) ||
       missing(features.subgroup_partitioned, compute.subgroup_partitioned) ||
       missing(features.cooperative_matrix, compute.cooperative_matrix) ||
+      missing(
+        features.cooperative_matrix_per_element_operations,
+        compute.cooperative_matrix_per_element_operations) ||
       missing(features.integer_dot_product, compute.integer_dot_product) ||
       missing(features.int64_atomics, any_int64_atomics(compute)) ||
       missing(features.float_atomics, any_float_atomics(compute)) ||
@@ -1361,6 +1389,13 @@ private:
       profile.features.cooperative_matrix,
       compute.cooperative_matrix,
       "cooperative_matrix");
+    enabled.cooperative_matrix_per_element_operations =
+      apply(
+        profile.features.cooperative_matrix_per_element_operations,
+        compute.cooperative_matrix_per_element_operations &&
+          compute.cooperative_matrix,
+        "cooperative_matrix_per_element_operations") &&
+      enabled.cooperative_matrix;
     enabled.integer_dot_product = apply(
       profile.features.integer_dot_product,
       compute.integer_dot_product,
@@ -1451,6 +1486,10 @@ private:
     if (compute.cooperative_matrix)
     {
       push_unique(vk::KHRCooperativeMatrixExtensionName);
+    }
+    if (compute.cooperative_matrix_per_element_operations)
+    {
+      push_unique(vk::EXTCooperativeMatrixMaintenance1ExtensionName);
     }
     if (any_float_atomics(compute))
     {

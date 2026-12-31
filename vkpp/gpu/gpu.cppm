@@ -213,6 +213,29 @@ struct kernel_traits<Element, Stage>
       return std::array<std::uint32_t, 0UZ> {};
     }
   }();
+  static constexpr auto per_element_epilogue_words = [] consteval -> auto {
+    if constexpr (
+      requires {
+        Stage::skeleton;
+        Stage::input_type;
+      } && requires { Stage::splices; })
+    {
+      if constexpr (
+        Stage::skeleton == fiat::skeleton_kind::contract &&
+        std::same_as<typename Stage::input_type, fiat::float16> &&
+        std::tuple_size_v<typename Stage::splices> != 0UZ)
+      {
+        return fiat::compile<
+          Element,
+          Stage,
+          fiat::collective_method::workgroup,
+          fiat::scan_method::reduce_then_scan,
+          fiat::cooperative_epilogue_path::per_element
+        >(Stage {});
+      }
+    }
+    return std::array<std::uint32_t, 0UZ> {};
+  }();
   static constexpr std::array entries =
     []<std::size_t... Index>(std::index_sequence<Index...>) {
       return std::array<std::string_view, sizeof...(Index)> {
@@ -842,6 +865,17 @@ public:
           return traits::subgroup_words;
         }
       }
+      if constexpr (requires { traits::per_element_epilogue_words; })
+      {
+        if (
+          !traits::per_element_epilogue_words.empty() &&
+          capabilities().cooperative_matrix_per_element_operations)
+        {
+          return std::span<const std::uint32_t> {
+            traits::per_element_epilogue_words,
+          };
+        }
+      }
       return traits::words;
     }();
 
@@ -1284,6 +1318,8 @@ private:
           .maximal_reconvergence            = capability_requirement::preferred,
           .subgroup_partitioned             = capability_requirement::preferred,
           .cooperative_matrix               = capability_requirement::preferred,
+          .cooperative_matrix_per_element_operations =
+            capability_requirement::preferred,
           .integer_dot_product              = capability_requirement::preferred,
           .int64_atomics                    = capability_requirement::preferred,
           .float_atomics                    = capability_requirement::preferred,
